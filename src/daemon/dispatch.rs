@@ -23,13 +23,100 @@ impl Daemon {
             );
         }
 
+        let method = req.method.as_str();
+        let refresh_cloud_list = method == "sync.cloud_list"
+            && req
+                .params
+                .as_ref()
+                .and_then(|params| params.get("refresh"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        // 开局直到会话登记、前台存档操作、配置/凭据修改都不能穿过后台的提交阶段。
+        // 前台请求入队时会先撤下后台仍在读数据的准备阶段。
+        let _foreground = if matches!(
+            method,
+            "daemon.shutdown"
+                | "config.reload"
+                | "config.set_source"
+                | "wine.set_prefix"
+                | "game.add"
+                | "game.create"
+                | "game.update"
+                | "game.remove"
+                | "game.launch"
+                | "sync.set_settings"
+                | "sync.set_credentials"
+                | "sync.set_kopia_password"
+                | "sync.unlock"
+                | "sync.set_master_password"
+                | "sync.clear_master_password"
+                | "sync.lock"
+                | "sync.test"
+                | "sync.now"
+                | "sync.restore"
+                | "sync.resolve"
+                | "sync.pairing"
+                | "sync.pair"
+                | "sync.reject"
+                | "sync.delete_version"
+                | "sync.delete_versions"
+                | "sync.delete_identity"
+        ) || refresh_cloud_list
+        {
+            Some(self.background_sync.foreground().await)
+        } else {
+            None
+        };
+        // Kopia 要复用同一份 repository.config；旧目标的读取全部结束才能让新目标重连。
+        let _target_change = if matches!(
+            method,
+            "config.reload"
+                | "config.set_source"
+                | "sync.set_settings"
+                | "sync.set_credentials"
+                | "sync.set_kopia_password"
+                | "sync.unlock"
+                | "sync.set_master_password"
+                | "sync.clear_master_password"
+                | "sync.lock"
+        ) {
+            let target = self.background_sync.target.write().await;
+            // 后台等待者可取消，但已经发出的严格读取会继续工作。
+            drop(self.index_download.lock().await);
+            Some(target)
+        } else {
+            None
+        };
+        let _target_use = if _target_change.is_none()
+            && (method == "game.launch"
+                || (method.starts_with("sync.")
+                    && !matches!(
+                        method,
+                        "sync.background_start"
+                            | "sync.background_focus"
+                            | "sync.status"
+                            | "sync.game_status"
+                            | "sync.snapshot"
+                    ))) {
+            Some(self.background_sync.target.read().await)
+        } else {
+            None
+        };
+        let previous_policy = if matches!(method, "config.reload" | "sync.set_settings") {
+            Some(self.background_policy().await)
+        } else {
+            None
+        };
         let id = req.id.clone();
-        match req.method.as_str() {
+        let reply = match method {
             "daemon.status" => respond(id, self.rpc_status().await),
-            "daemon.shutdown" => Reply {
-                body: rpc_ok(id, json!({ "success": true })).body,
-                shutdown: true,
-            },
+            "daemon.shutdown" => {
+                self.background_sync.stop();
+                Reply {
+                    body: rpc_ok(id, json!({ "success": true })).body,
+                    shutdown: true,
+                }
+            }
             "config.reload" => respond(id, self.rpc_reload_config().await),
             "config.set_source" => {
                 let portable = req
@@ -54,6 +141,14 @@ impl Daemon {
             }
 
             "game.list" => respond(id, self.rpc_game_list().await),
+            "game.preview_root_saves" => {
+                match serde_json::from_value::<super::root_save_preview::RootSavePreview>(
+                    Value::Object(req.params.unwrap_or_default()),
+                ) {
+                    Ok(preview) => respond(id, self.rpc_preview_root_saves(preview).await),
+                    Err(e) => rpc_err(id, -32602, format!("参数无效: {e}")),
+                }
+            }
             "mount.infer" => match param_str(&req.params, "path") {
                 Ok(path) => respond(id, self.rpc_mount_infer(Path::new(path)).await),
                 Err(e) => rpc_err(id, -32602, e),
@@ -156,6 +251,15 @@ impl Daemon {
                 (Err(e), _) | (_, Err(e)) => rpc_err(id, -32602, e),
             },
             "sync.status" => respond(id, self.rpc_sync_status().await),
+            "sync.game_status" => match param_str(&req.params, "id") {
+                Ok(game_id) => respond(id, self.rpc_sync_game_status(game_id).await),
+                Err(e) => rpc_err(id, -32602, e),
+            },
+            "sync.background_start" => respond(id, self.rpc_sync_background_start().await),
+            "sync.background_focus" => match param_str(&req.params, "id") {
+                Ok(game_id) => respond(id, self.rpc_sync_background_focus(game_id).await),
+                Err(e) => rpc_err(id, -32602, e),
+            },
             // 横幅（§6.8 A）：页面进去之后**异步**问一次"三方现在长什么样"。只读，
             // 不读存档内容（本机的内容值只从登记簿里取），云端只读本机缓存那份索引。
             "sync.snapshot" => match param_str(&req.params, "id") {
@@ -220,17 +324,8 @@ impl Daemon {
             },
             "sync.cloud_games" => respond(id, self.rpc_sync_cloud_games().await),
             // 云端现在有哪些游戏：读**本机缓存**（一个桶一份的索引），不读身份卡。
-            // `refresh: true` 是「云端存档」页那颗刷新按钮（强制联网）；不传就只在缓存过了
-            // 一小时、或者本地还没有缓存时才去云端（见 `sync_rpc::index::cloud_index_view`）。
-            "sync.cloud_list" => {
-                let refresh = req
-                    .params
-                    .as_ref()
-                    .and_then(|params| params.get("refresh"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                respond(id, self.rpc_sync_cloud_list(refresh).await)
-            }
+            // `refresh: true` 强制联网；浏览已有缓存时不发请求。
+            "sync.cloud_list" => respond(id, self.rpc_sync_cloud_list(refresh_cloud_list).await),
             // 云端某一款的版本：参数是**云端落点**（`sync.cloud_games` 给的 id），不是
             // 本机 id —— 云端有而本机没有的游戏也要能列出它的版本。
             "sync.cloud_versions" => match param_str(&req.params, "key") {
@@ -334,6 +429,15 @@ impl Daemon {
                 Err(e) => rpc_err(id, -32602, e),
             },
             other => rpc_err(id, -32601, format!("method not found: {other}")),
+        };
+        if let Some(previous) = previous_policy {
+            let policy = self.background_policy().await;
+            if previous.signature != policy.signature {
+                self.index_download.lock().await.target_changed();
+                self.clear_launch_sync_for_target_change();
+            }
+            self.background_sync.update_policy(&policy);
         }
+        reply
     }
 }

@@ -27,6 +27,7 @@ use crate::sync::runner::Runner;
 pub(super) struct Packed {
     pub identity: PackIdentity,
     pub cloud_key: String,
+    pub machine: MachineIdentity,
 }
 
 impl Daemon {
@@ -199,11 +200,12 @@ impl Daemon {
             cloud_key: resolved.key,
             identity: PackIdentity {
                 cloud_id: resolved.identity.cloud_id,
-                machine_id: Some(machine.machine_id),
+                machine_id: Some(machine.machine_id.clone()),
                 // 包里只带**一个**指纹（这一台机器此刻用的那个）；卡里的那一串是历史。
                 fingerprint: machine.fingerprints.first().cloned(),
-                locations: machine.locations,
+                locations: machine.locations.clone(),
             },
+            machine,
         })
     }
 

@@ -2,17 +2,15 @@
 //!
 //! 这个模块做五件事：
 //!
-//!   1. **上传之后**把动过的那一条并进索引（[`Daemon::refresh_index_for`]）；
+//!   1. **上传之后**严格发布动过的那一条索引；
 //!   2. **深度扫描之后**整份重建（[`Daemon::rebuild_index`]，配对扫描顺带做，因为那时
 //!      所有身份卡都在手上）；
 //!   3. 读出来给「云端存档」页（[`Daemon::rpc_sync_cloud_list`]）；
 //!   4. 与本机配置对照：哪一条已配对、哪一条本机没有；
-//!   5. **读的时候走本机缓存**（[`Daemon::cloud_index_view`]）：默认零网络，只有用户按
-//!      刷新、本地还没有缓存、以及那个每小时的循环（`crate::daemon::index_refresh`）才
-//!      真的去云端 —— 用户 2026-09-23："读云端太慢，索引该下载到本地再在本地查"。
+//!   5. 浏览优先读磁盘缓存（[`Daemon::cloud_index_view`]）。自动对账与缓存刷新共享
+//!      [`Daemon::strict_index`] 的进程内严格结果，两者的失败处理各自独立。
 //!
-//! ⚠ **写入一律"尽力而为"**：索引是加速用的镜像，不是真相（真相是身份卡）。写失败只记
-//! 日志 —— **绝不许**让上传失败，包才是要紧的东西。
+//! 上传需要确认索引指向本次版本和内容值。深扫与删除仍使用各自的索引维护流程。
 
 use std::collections::HashMap;
 
@@ -21,9 +19,12 @@ use serde_json::{Value, json};
 use super::rows;
 use super::{CHECK_TIMEOUT, Daemon, Runner};
 use crate::config::SyncConfig;
+use crate::daemon::index_download::{ReadError, ReadMode};
 use crate::sync::cloud::{CloudGame, GameIdentity};
 use crate::sync::index::{CloudIndex, IndexGame};
 use crate::sync::index_cache::{self, CachedIndex};
+
+mod strict_read;
 
 /// 读出来的一份索引 —— 以及它是不是本机缓存里的那一份。
 ///
@@ -45,7 +46,7 @@ pub(in crate::daemon) struct IndexView {
 
 impl Daemon {
     /// 本机缓存里那份索引（按当前目标签名）。读不懂/对不上都当没有（见 `index_cache`）。
-    fn cached_index(&self, signature: &str) -> Option<CachedIndex> {
+    pub(super) fn cached_index(&self, signature: &str) -> Option<CachedIndex> {
         index_cache::read_at(&crate::config::data_dir(), signature)
     }
 
@@ -58,7 +59,7 @@ impl Daemon {
     /// 交回去是为了"一次采样，一处真相"：调用方要拿那个时间去回答用户，而它若是自己
     /// 再采一次，就会比文件里的晚 1ms —— "第一次响应里的时间"与"第二次读缓存拿到的"
     /// 于是对不上（`tests/ipc_e2e/sync_index.rs` 上红了五轮的就是它）。
-    fn remember_index(&self, signature: &str, index: Option<CloudIndex>) -> CachedIndex {
+    pub(super) fn remember_index(&self, signature: &str, index: Option<CloudIndex>) -> CachedIndex {
         let cached = CachedIndex::new(signature, index);
         if let Err(error) = index_cache::write_at(&crate::config::data_dir(), &cached) {
             tracing::warn!("云端索引缓存没写成（不影响别的）: {error}");
@@ -66,38 +67,8 @@ impl Daemon {
         cached
     }
 
-    /// 记下（或清掉）最近一次刷新失败的原因 —— 读的时候要把它带给界面。
-    async fn remember_refresh_error(&self, error: Option<String>) {
-        *self.index_refresh_error.write().await = error;
-    }
-
-    async fn refresh_error(&self) -> Option<String> {
-        self.index_refresh_error.read().await.clone()
-    }
-
-    /// 真的去云端读一次索引，顺便更新缓存与"上次刷新失败"那笔账。
-    ///
-    /// **只有这一处**碰网络：用户按的刷新、本地还没有缓存，两条路都汇到这里。
-    ///
-    /// 交回去的是 `(索引, 写进缓存的那个时间)` —— 时间必须来自写入的那一份，见
-    /// [`Self::remember_index`]。
-    async fn fetch_index(
-        &self,
-        signature: &str,
-        settings: &SyncConfig,
-    ) -> Result<(Option<CloudIndex>, String), String> {
-        let runner = self.sync_runner(settings)?;
-        let index = tokio::time::timeout(CHECK_TIMEOUT, runner.read_index())
-            .await
-            .map_err(|_| {
-                format!(
-                    "读云端索引超过 {} 秒没有回应 —— 网络通不通?",
-                    CHECK_TIMEOUT.as_secs()
-                )
-            })?
-            .map_err(|e| e.to_string())?;
-        let cached = self.remember_index(signature, index.clone());
-        Ok((index, cached.cached_at))
+    pub(super) fn refresh_error(&self, signature: &str) -> Option<String> {
+        self.index_download.try_lock().ok()?.error(signature)
     }
 
     /// 读云端索引：**只看本机缓存**；只有用户按刷新、或者本地**还没有**缓存时才去云端。
@@ -123,49 +94,42 @@ impl Daemon {
                 index: cached.index.clone(),
                 from_cache: true,
                 cached_at: cached.cached_at.clone(),
-                refresh_error: self.refresh_error().await,
+                refresh_error: self.refresh_error(&signature),
             });
         }
 
-        match self.fetch_index(&signature, &settings).await {
-            Ok((index, cached_at)) => {
-                self.remember_refresh_error(None).await;
-                let len = index.as_ref().map(CloudIndex::len);
-                tracing::debug!(
-                    "云端索引已读（{}）: {len:?} 款",
-                    if refresh { "刷新" } else { "缓存过期" }
-                );
-                Ok(IndexView {
-                    index,
-                    from_cache: false,
-                    cached_at,
-                    refresh_error: None,
-                })
-            }
+        let mode = if refresh {
+            ReadMode::Force
+        } else {
+            ReadMode::Automatic
+        };
+        match self.strict_index(&settings, mode).await {
+            Ok(index) => Ok(IndexView {
+                index: index.index.clone(),
+                from_cache: false,
+                cached_at: index.cached_at.clone(),
+                refresh_error: None,
+            }),
             // 读不成但手上有旧的：**给旧的 + 说清为什么旧**。让整页报错才是更坏的体验
             // （用户要的是"能看见"，而这份索引旧一点并不会做错事）。
             Err(error) if cached.is_some() => {
                 tracing::warn!("读云端索引失败（先给本机缓存）: {error}");
-                self.remember_refresh_error(Some(error)).await;
                 let cached = cached.expect("上面判过 is_some");
                 Ok(IndexView {
                     index: cached.index,
                     from_cache: true,
                     cached_at: cached.cached_at,
-                    refresh_error: self.refresh_error().await,
+                    refresh_error: Some(error.to_string()),
                 })
             }
             // 连旧缓存都没有：如实报错（界面那句是"没问成"，不是"云端没有"）。
-            Err(error) => {
-                self.remember_refresh_error(Some(error.clone())).await;
-                Err(error)
-            }
+            Err(error) => Err(error.to_string()),
         }
     }
 
     /// 云端那一款的版本**变了**（删了一版 / 清空了 / 整条词条被删）：把索引改对。
     ///
-    /// 与 [`Self::refresh_index_for`] 的区别：那条路要**本机 id**，它从头造一条 entry
+    /// 与上传发布的区别：那条路要**本机 id**，它从头造一条 entry
     /// （得读配置里的 `cloud_id` / `name`）。而删除是按**云端落点**做的 —— 云端有、本机
     /// 没有的游戏也要能删，那种款配置里压根没有对应条目，但索引里本来就有它，所以直接
     /// 改那一行。`gone = true` 是"词条已经没了"，那一整条要从列表里消失。
@@ -229,119 +193,31 @@ impl Daemon {
     /// （见 `crate::daemon::index_refresh`）。没配齐或拿不到凭据时安静跳过 —— 没配云同步的
     /// 人不该被这个循环刷屏。
     pub(in crate::daemon) async fn refresh_cached_index(&self, why: &str) {
-        let settings = self.config.read().await.sync.clone();
-        let Some(signature) = crate::sync::signature::of(&settings) else {
-            return;
-        };
-        match self.fetch_index(&signature, &settings).await {
-            Ok((index, _)) => {
-                let count = index.as_ref().map(CloudIndex::len);
-                self.remember_refresh_error(None).await;
-                tracing::debug!("云端索引已刷新（{why}）: {count:?} 款");
+        loop {
+            let target = self.background_sync.target.read().await;
+            let settings = self.config.read().await.sync.clone();
+            if !settings.enabled
+                || !settings.background_auto_sync
+                || crate::sync::signature::of(&settings).is_none()
+            {
+                return;
             }
-            Err(error) => {
-                // 拿不到凭据/没装引擎那种"配置问题"不该每小时刷一次日志，但用户要求在界面上
-                // 看得见 —— 所以账记着（界面会显示），日志按 warn 留一条就够。
-                tracing::warn!("云端索引刷新失败（{why}）: {error}");
-                self.remember_refresh_error(Some(error)).await;
+            match self.strict_index(&settings, ReadMode::Automatic).await {
+                Ok(_) => return,
+                Err(ReadError::WaitUntil(deadline)) => {
+                    drop(target);
+                    tokio::time::sleep_until(deadline).await;
+                }
+                Err(error) => {
+                    tracing::warn!("云端索引刷新失败（{why}）: {error}");
+                    return;
+                }
             }
         }
     }
 }
 
 impl Daemon {
-    /// 这一款现在该记成索引里的哪一条。
-    ///
-    /// 只用**本机配置 + 云端版本名列表**，**不读身份卡**：别的机器记下的指纹/位置由
-    /// [`Runner::update_index`] 合并时保留，不必我们再去读一遍。
-    async fn index_entry(
-        &self,
-        runner: &Runner,
-        game_id: &str,
-        cloud_key: &str,
-        latest_digest: Option<&str>,
-    ) -> Result<IndexGame, String> {
-        let (cloud_id, name) = {
-            let config = self.config.read().await;
-            let game = config
-                .games
-                .get(game_id)
-                .ok_or_else(|| format!("配置中找不到游戏: {game_id}"))?;
-            (
-                game.cloud_id
-                    .clone()
-                    .ok_or_else(|| format!("{game_id} 还没有云端身份"))?,
-                game.name.clone(),
-            )
-        };
-
-        let versions = runner
-            .packages(cloud_key)
-            .await
-            .map_err(|e| e.to_string())?;
-        let latest = versions.last().cloned();
-
-        let mut identity = GameIdentity::new(&cloud_id, &name);
-        identity.merge_machine(self.machine_identity_of(game_id).await?);
-        let mut game = IndexGame::from_identity(cloud_key, identity);
-        // 大小那一刀（§12 D2）再填；现在如实当"不知道"。
-        game.versions = versions.len();
-        game.latest = latest;
-        // 最近一版的内容值来自**刚打完的那个包**（上传成功才走到这里）。
-        game.latest_digest = latest_digest.map(str::to_string);
-        Ok(game)
-    }
-
-    /// 上传成功之后把这一条并进索引。**尽力而为**：写不进去只记日志。
-    ///
-    /// 调用点在"这一版已经上云了"之后 —— 索引没记上顶多让「云端存档」页晚一步看见它，
-    /// 而让上传报错会让人以为存档没保住。
-    ///
-    /// `latest_digest` 是**刚上云的那一版的内容值**（打包顺手算出来的，随
-    /// [`crate::sync::runner::GameOutcome`] 交回来）：索引里记的它，就是外面判"云端最新
-    /// 那一版与本机是不是同一版"的依据（PLATFORMS.md §6.1(d)）。调用方**只在真的上传
-    /// 成功时**带着 `Some` 进来 —— 没传上去却写了一个值，会让判定以为云端有那一版。
-    pub(super) async fn refresh_index_for(
-        &self,
-        runner: &Runner,
-        game_id: &str,
-        latest_digest: Option<&str>,
-    ) {
-        let cloud_key = match self.cloud_key_of(game_id).await {
-            Ok(key) => key,
-            Err(error) => {
-                tracing::warn!("{game_id}: 索引没记上（拿不到云端落点）: {error}");
-                return;
-            }
-        };
-        let entry = match self
-            .index_entry(runner, game_id, &cloud_key, latest_digest)
-            .await
-        {
-            Ok(entry) => entry,
-            Err(error) => {
-                tracing::warn!("{game_id}: 索引没记上: {error}");
-                return;
-            }
-        };
-        let machine_id = match self.machine_id().await {
-            Ok(id) => id,
-            Err(error) => {
-                tracing::warn!("{game_id}: 索引没记上（拿不到机器 id）: {error}");
-                return;
-            }
-        };
-        match runner.update_index(&machine_id, vec![entry]).await {
-            Ok(index) => {
-                // 刚写过云端那份，就顺手把本机缓存也更新掉 —— 下一次读连网络都省了
-                // （用户 2026-09-23："每次同步自动更新"）。
-                self.remember_index_for_current_target(&index).await;
-                tracing::debug!("{game_id}: 索引已更新（云端 {} 款）", index.len());
-            }
-            Err(error) => tracing::warn!("{game_id}: 索引没记上: {error}"),
-        }
-    }
-
     /// 用当前同步设置算出签名，把这份索引记进本机缓存（上传成功/深扫之后用）。
     ///
     /// 算不出签名（没配 bucket）就什么都不做 —— 那时也没有"这个目标的缓存"可言。
@@ -349,7 +225,10 @@ impl Daemon {
         let settings = self.config.read().await.sync.clone();
         if let Some(signature) = crate::sync::signature::of(&settings) {
             self.remember_index(&signature, Some(index.clone()));
-            self.remember_refresh_error(None).await;
+            self.index_download
+                .lock()
+                .await
+                .index_changed(&signature, None);
         }
     }
 

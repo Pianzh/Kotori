@@ -142,7 +142,9 @@ fn stopping_the_service_by_hand_is_not_undone_by_the_ui() {
     // 「启动服务」之后牌子摘掉,连接状态由回包摆正。
     let _ = app.update(Message::ServiceStart);
     assert!(app.service_busy);
-    let _ = app.update(Message::ServiceStarted(Ok("后台服务已启动".into())));
+    let _ = app.update(Message::DaemonStartupFinished(Ok(
+        crate::ui::daemon_startup::StartupOutcome::Ready(vec![ui_game()]),
+    )));
     assert!(!app.daemon_paused);
     let _ = app.update(Message::GamesLoaded(Ok(vec![ui_game()])));
     assert_eq!(app.daemon_connected, Some(true));
@@ -191,6 +193,12 @@ fn a_service_that_is_alive_again_clears_the_stopped_flag() {
     let _ = app.update(Message::ServiceStopped(Ok("后台服务已停止".into())));
     assert!(app.daemon_paused, "停掉了牌子就该立着");
     assert!(!app.service_busy);
+    let stale = crate::ui::tasks::DaemonStatus {
+        requested_at: app.daemon_stopped_at,
+        ..Default::default()
+    };
+    let _ = app.update(Message::StatusLoaded(Ok(stale)));
+    assert!(app.daemon_paused, "关停前的回包不能重新激活自动连接");
     let _ = app.update(Message::StatusLoaded(Ok(Default::default())));
     assert!(!app.daemon_paused, "别处又起了守护进程,牌子要摘");
     assert_eq!(app.daemon_connected, Some(true));

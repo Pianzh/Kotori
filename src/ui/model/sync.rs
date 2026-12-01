@@ -101,6 +101,57 @@ pub struct SyncStatus {
     pub games: Vec<SyncGameRow>,
 }
 
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub(in crate::ui) struct BackgroundSyncStatus {
+    pub running: bool,
+    #[serde(default)]
+    pub revision: u64,
+    pub issues: Vec<BackgroundSyncIssue>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(in crate::ui) struct BackgroundSyncIssue {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+impl BackgroundSyncStatus {
+    pub(in crate::ui) fn summary(&self) -> String {
+        if self.running || self.issues.is_empty() {
+            return String::new();
+        }
+        let conflicts = self
+            .issues
+            .iter()
+            .filter(|issue| issue.kind == "conflict")
+            .count();
+        let others = self.issues.len() - conflicts;
+        let detail = match (conflicts, others) {
+            (0, others) => format!("{others} 款未同步"),
+            (conflicts, 0) => format!("{conflicts} 款存档有冲突，已跳过"),
+            (conflicts, others) => format!("{conflicts} 款存档有冲突，另有 {others} 款未同步"),
+        };
+        let names = self
+            .issues
+            .iter()
+            .take(3)
+            .map(|issue| issue.name.as_str())
+            .collect::<Vec<_>>();
+        let remaining = self.issues.len() - names.len();
+        let more = if remaining > 0 {
+            format!("等 {} 款", self.issues.len())
+        } else {
+            String::new()
+        };
+        format!(
+            "自动后台同步：{detail}（{}{more}）。进入游戏查看详情。",
+            names.join("、")
+        )
+    }
+}
+
 impl SyncStatus {
     /// Whether one of our credential slots is filled. `sync.status` reports
     /// account names only — never a value.
@@ -317,6 +368,11 @@ impl SyncForm {
     }
 }
 
+/// 单独保存开关，避免普通同步表单的草稿覆盖已经生效的值。
+pub(in crate::ui) fn background_auto_sync_patch(enabled: bool) -> serde_json::Map<String, Value> {
+    crate::rpc::params([("background_auto_sync", Value::Bool(enabled))])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,7 +426,7 @@ mod tests {
         assert_eq!(form.patch().unwrap()["keep_versions"], 0);
     }
 
-    /// 界面发出去的键，必须与 `[sync]` 里真实存在的键**一模一样**。
+    /// 普通表单与独立开关发出去的键，加起来必须恰好覆盖 `[sync]`，且两份不能重叠。
     ///
     /// 少了 = 用户改不了那一项（界面上有框、存不进去）；多了 = daemon 那边
     /// `deny_unknown_fields` 会报"参数无效"。
@@ -383,16 +439,27 @@ mod tests {
         let mut form = SyncForm::default();
         form.apply(&sync_status_fixture(), &sync_payload()["settings"]);
 
-        let mut patched: Vec<String> = form
-            .patch()
-            .unwrap()
+        let form_patch = form.patch().unwrap();
+        let background_patch = background_auto_sync_patch(false);
+        assert_eq!(background_patch.len(), 1, "独立开关只提交自己的字段");
+        assert_eq!(
+            background_patch["background_auto_sync"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            background_auto_sync_patch(true)["background_auto_sync"].as_bool(),
+            Some(true)
+        );
+
+        // 拼接键后排序，重复键照样会让断言失败，避免普通表单覆盖独立保存的开关。
+        let mut patched: Vec<_> = form_patch
             .as_object()
             .unwrap()
             .keys()
-            .cloned()
+            .chain(background_patch.keys())
             .collect();
         let config = serde_json::to_value(crate::config::SyncConfig::default()).unwrap();
-        let mut expected: Vec<String> = config.as_object().unwrap().keys().cloned().collect();
+        let mut expected: Vec<_> = config.as_object().unwrap().keys().collect();
         patched.sort();
         expected.sort();
 

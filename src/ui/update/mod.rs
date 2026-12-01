@@ -8,6 +8,7 @@
 use super::*;
 
 mod add;
+mod background_sync;
 mod banner;
 mod cloud;
 mod picker;
@@ -48,33 +49,7 @@ impl App {
                 // 「云端存档」那两层覆盖同理（切页之后再切回来是另一份清单）。
                 self.cloud_version.closed();
                 self.error = None;
-                if tab == Tab::Cloud {
-                    return self.cloud_entered();
-                }
-                if tab == Tab::Settings || tab == Tab::Sync {
-                    // Re-read them all, they may have changed on disk (or in the
-                    // daemon, which is the only writer).
-                    let mut tasks = vec![
-                        self.activity(
-                            "探测 wine",
-                            async { load_wine_status().await },
-                            Message::WineStatusLoaded,
-                        ),
-                        Task::perform(async { load_sync_status().await }, |result| {
-                            Message::SyncStatusLoaded(Box::new(result))
-                        }),
-                    ];
-                    // 环境检查只在设置页问:它会真去跑几个外部程序(见 `platform`)。
-                    if tab == Tab::Settings {
-                        tasks.push(self.activity(
-                            "检查运行环境",
-                            async { load_environment().await },
-                            Message::EnvironmentLoaded,
-                        ));
-                    }
-                    return Task::batch(tasks);
-                }
-                Task::none()
+                self.load_tab_data()
             }
             // 「从正在运行的进程里挑」那一族消息在 `update/picker.rs`。
             m @ (Message::ProcessPickerOpen
@@ -86,31 +61,45 @@ impl App {
                 self.error = None;
                 self.loading = true;
                 // 后台服务是用户自己停的:刷新只看看它在不在,不许顺手把它拉起来。
-                if self.daemon_paused {
+                if self.daemon_paused || self.daemon_startup == daemon_startup::StartupState::Ready
+                {
                     self.activity(
                         "重新载入游戏库",
                         async { load_without_booting().await },
                         Message::GamesLoaded,
                     )
                 } else {
-                    self.activity(
-                        "重新载入游戏库",
-                        async { connect_and_load().await },
-                        Message::GamesLoaded,
-                    )
+                    self.begin_daemon_startup()
                 }
             }
+            Message::DaemonStartupFinished(result) => self.daemon_startup_finished(result),
             Message::GamesLoaded(Ok(games)) => {
+                let first_connection = self.daemon_startup == daemon_startup::StartupState::Ready
+                    && !self.background_start_sent
+                    && !self.daemon_paused;
                 self.games = games;
                 self.loading = false;
+                if self.daemon_paused {
+                    return Task::none();
+                }
                 self.daemon_connected = Some(true);
-                // 连上了就是连上了 —— 无论它是我们拉起来的还是用户从别处起的。
-                self.daemon_paused = false;
                 // ⚠ 这里**不许**清错误条：保存失败之后紧跟着就是这一次刷新，从前那句
                 // `self.error = None` 会把刚弹出来的提示在 0.2 秒内吃掉（用户 2026-09-27
                 // 报的"顶部错误条一闪就没"）。现在统一由 `set_error` 的 3 秒定时器收尾。
                 self.retry_attempts = 0;
-                Task::none()
+                let start = self.start_background_sync_once();
+                if !first_connection {
+                    return start;
+                }
+                // 首屏只问会话和后台同步状态；完整的 `sync.status` 留给云同步页和显式操作。
+                let socket = self.daemon_socket.clone();
+                Task::batch([
+                    start,
+                    Task::perform(
+                        async move { load_status(&socket).await },
+                        Message::StatusLoaded,
+                    ),
+                ])
             }
             Message::GamesLoaded(Err(e)) => {
                 self.loading = false;
@@ -121,6 +110,10 @@ impl App {
                     self.retry_attempts = 0;
                     return error_task;
                 }
+                if self.daemon_startup == daemon_startup::StartupState::Ready {
+                    self.daemon_startup = daemon_startup::StartupState::Pending;
+                    self.background_start_sent = false;
+                }
                 // Self-heal: keep retrying with backoff, so the UI recovers on
                 // its own once the daemon is back.
                 self.retry_attempts = self.retry_attempts.saturating_add(1);
@@ -129,12 +122,18 @@ impl App {
                     return Task::batch([
                         error_task,
                         Task::perform(async move { tokio::time::sleep(delay).await }, |_| {
-                            Message::Refresh
+                            Message::DaemonReconnect
                         }),
                     ]);
                 }
                 error_task
             }
+            Message::DaemonReconnect
+                if self.daemon_startup == daemon_startup::StartupState::Pending =>
+            {
+                self.begin_daemon_startup()
+            }
+            Message::DaemonReconnect => Task::none(),
             // 一颗按钮两种时候:该启动还是该停由 `run_action` 说了算(文案也从同一
             // 份会话表来,所以两者不可能再说两套话)。
             Message::ToggleRun(game_id) => self.toggle_run(game_id),
@@ -203,7 +202,6 @@ impl App {
                 } else {
                     Task::none()
                 };
-                let mut load_sync = false;
                 if let Some(g) = self.games.iter().find(|g| g.id == id) {
                     self.selected = Some(g.id.clone());
                     self.saved_msg = None;
@@ -217,27 +215,16 @@ impl App {
                     // Seed the form from the *stored* profile. Anything else
                     // means a plain "open + save" silently rewrites settings.
                     self.draft = Some(Draft::from_game(g));
-                    // 这一页现在也显示这个游戏的云存档状况,而 `sync.status` 平时只在
-                    // 打开「云同步」/「设置」页时才读 —— 直接从游戏库点进来时补一次。
-                    load_sync = self.sync_status.is_none();
+                    self.detail_sync_row = None;
+                    // 同一款重新进入时读当前缓存，避免沿用上一轮留下的三方横幅。
+                    if !self.sync_banner.loading {
+                        self.sync_banner = SyncBanner::default();
+                    }
+                    let banner = self.banner_requested(&id);
+                    let row = self.load_detail_sync(id.clone());
+                    return Task::batch([flush, banner, row, self.focus_background_sync(id)]);
                 }
-                // 进这一页（§6.8 A 的第一处）：**异步**问一次三方状态，横幅先写「正在核对…」。
-                // ⚠ 它与上面那份 `sync.status` 是两回事：那份说的是"这一款参不参与、上次怎么样"，
-                // 这一份说的是"本机 / 云端 / 基线现在各是什么"。
-                let banner = match self.selected.clone() {
-                    Some(id) => self.banner_requested(&id),
-                    None => Task::none(),
-                };
-                if load_sync {
-                    return Task::batch([
-                        flush,
-                        banner,
-                        Task::perform(async { load_sync_status().await }, |result| {
-                            Message::SyncStatusLoaded(Box::new(result))
-                        }),
-                    ]);
-                }
-                Task::batch([flush, banner])
+                flush
             }
             Message::BackToList => {
                 // 离开这一页之前先把草稿交出去：`draft` 下面就被清掉了，不先发这一笔，
@@ -304,7 +291,7 @@ impl App {
                     self.error = None;
                     self.activity(
                         "重新载入游戏库",
-                        async { connect_and_load().await },
+                        async { load_without_booting().await },
                         Message::GamesLoaded,
                     )
                 }
@@ -334,6 +321,7 @@ impl App {
             | Message::CloudPickNewIdentity
             | Message::GamePaired(..)) => self.update_add(m),
             // ── 云同步（处理在 `update::update_sync`） ──
+            m if background_sync::handles(&m) => self.update_background_sync(m),
             m @ (Message::SyncStatusLoaded(..)
             | Message::SyncToggleEnabled(..)
             | Message::SyncToggleEnabledSaved(..)
@@ -475,6 +463,10 @@ impl App {
                 self.saving = false;
                 self.service_busy = false;
                 self.sync_form.busy = false;
+                self.background_setting_pending = false;
+                if self.daemon_startup == daemon_startup::StartupState::Checking {
+                    self.daemon_startup = daemon_startup::StartupState::Failed;
+                }
                 // ⚠ **所有**"等回包才复位"的位都要清（SC-03）：漏掉哪一个，那颗按钮
                 // 就永久灰死 —— 而它的回包已经在 panic 里蒸发了，没有任何东西会来
                 // 复位它，用户唯一的出路是重启界面。加一个这种位，这里就得跟着加。
@@ -506,6 +498,7 @@ impl App {
                 self.update(*inner)
             }
             Message::ProfileSaved(generation, result) => self.profile_saved(generation, result),
+            Message::RootSave(event) => self.update_root_saves(event),
             Message::ResetProfile => self.reset_profile(),
             Message::PickerProbed(result) => {
                 if let Err(reason) = &result {

@@ -1,14 +1,14 @@
 //! 存档的上行：把本机这一版打成一个包推上云端（`upload`）。
 //!
 //! 与 `pull.rs` 分开：上传是"我说了算"——包打的是本机现状，旧包一个都不动
-//! （失败也不动），所以上传失败最多是这一版没上去，回退能力毫发无损。
+//! 直到新版本的索引确认发布，才由调用方清理旧包。
 
 use super::staging::Staging;
 use super::{COMMAND_TIMEOUT, GameOutcome, LocationOutcome, Runner};
 use crate::sync::cloud::PackIdentity;
 
 impl Runner {
-    /// Push every location of a game into the cloud as one package.
+    /// 上传完整存档包，并在确认索引发布后返回成功结果。
     ///
     /// 全量上传，不做"内容没变就跳过"：想省空间的人用 kopia（用户 2026-09-15
     /// 明确）。换来的是"一个包 = 一个时间点的完整存档"，恢复因此不需要拼差量。
@@ -21,6 +21,7 @@ impl Runner {
         cloud_key: &str,
         targets: &[crate::sync::SaveTarget],
         identity: Option<&PackIdentity>,
+        publish: impl AsyncFnOnce(&str, &str) -> Result<(), String>,
     ) -> GameOutcome {
         if let Err(error) = self.ready() {
             return GameOutcome::failed(game_id, name, error.to_string());
@@ -32,7 +33,7 @@ impl Runner {
         };
         let stamp = crate::sync::version_stamp(chrono::Utc::now());
 
-        let send = self
+        let sent = self
             .send_version(
                 cloud_key,
                 &stamp,
@@ -43,61 +44,38 @@ impl Runner {
             )
             .await;
 
-        // 本机一个存档目录都没有：引擎已经不上传了（两个引擎共用这条判据），
-        // 这里只把"没东西可传"如实说出来。
-        if let Ok(report) = &send
-            && report.locations.is_empty()
-        {
-            return GameOutcome::from_locations(
+        let report = match sent {
+            Ok(report) => report,
+            Err(error) if targets.is_empty() => {
+                return GameOutcome::failed(game_id, name, error.to_string());
+            }
+            Err(error) => {
+                let locations = targets
+                    .iter()
+                    .map(|target| LocationOutcome::new(target, "failed", error.to_string()))
+                    .collect();
+                return GameOutcome::from_locations(game_id, name, locations);
+            }
+        };
+        if let Err(error) = publish(&stamp, &report.digest).await {
+            return GameOutcome::failed(
                 game_id,
                 name,
-                targets
-                    .iter()
-                    .map(|target| {
-                        LocationOutcome::new(target, "skipped", "本地没有这个目录，没什么可上传的")
-                    })
-                    .collect(),
+                format!("存档包 {stamp} 已上传，但发布云端索引失败：{error}"),
             );
         }
-
-        if let Ok(report) = &send {
-            tracing::info!(
-                "{game_id}: 打包完成 {stamp}（{} 个文件，跳过 {} 个被排除的，digest {}）",
-                report.entries.len(),
-                report.excluded,
-                &report.digest[..8.min(report.digest.len())]
-            );
-        }
-
-        let outcomes = targets
+        tracing::info!(
+            "{game_id}: 已发布 {stamp}（{} 个文件，排除 {} 个，digest {}）",
+            report.entries.len(),
+            report.excluded,
+            &report.digest[..8.min(report.digest.len())],
+        );
+        let locations = targets
             .iter()
-            .map(|target| match &send {
-                Err(error) => LocationOutcome::new(target, "failed", error.to_string()),
-                Ok(report) if report.missing.contains(&target.key) => {
-                    LocationOutcome::new(target, "skipped", "本地没有这个目录，没什么可上传的")
-                }
-                Ok(_) => LocationOutcome::new(target, "uploaded", format!("已上传为 {stamp}")),
-            })
-            .collect::<Vec<_>>();
-
-        // Retention is a separate, best-effort step: failing to tidy up must
-        // never turn a successful upload into a failure.
-        if send.is_ok()
-            && self.settings.keep_versions > 0
-            && let Err(error) = self.prune(cloud_key).await
-        {
-            tracing::warn!("{game_id}: 清理旧版本失败: {error}");
-        }
-
-        // 内容值与版本名随结果一起交回去：调用方拿它写索引的 `latest_digest`
-        // （§6.6 第 1 步）与基线（§6.6 第 3 步）—— 写下去的必须是**真的上去了的那一版**，
-        // 不必事后回本机或云端再问一遍。上传失败（`Err`）时两个都没有，调用方也就
-        // 不会去写索引与基线。
-        let (stamp, digest) = match send.as_ref() {
-            Ok(report) => (Some(stamp), Some(report.digest.clone())),
-            Err(_) => (None, None),
-        };
-        GameOutcome::from_locations(game_id, name, outcomes).with_version(stamp, digest)
+            .map(|target| LocationOutcome::new(target, "uploaded", format!("已上传为 {stamp}")))
+            .collect();
+        GameOutcome::from_locations(game_id, name, locations)
+            .with_version(Some(stamp), Some(report.digest))
     }
 }
 
@@ -137,6 +115,7 @@ mod tests {
                 "demo",
                 std::slice::from_ref(&target),
                 Some(&identity()),
+                async |_, _| Ok(()),
             )
             .await;
         assert!(outcome.ok, "{outcome:?}");
@@ -185,14 +164,12 @@ mod tests {
                 "demo",
                 &[target(&absent, "savedata", "rel-savedata")],
                 Some(&identity()),
+                async |_, _| panic!("missing saves must block publication"),
             )
             .await;
 
-        assert!(
-            outcome.ok,
-            "nothing to upload is not a failure: {outcome:?}"
-        );
-        assert_eq!(outcome.locations[0].action, "skipped");
+        assert!(!outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.locations[0].action, "failed");
         assert!(fake.calls().is_empty(), "no rclone call was needed");
         assert!(
             fake.package_names("demo").is_empty(),
@@ -201,7 +178,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_missing_location_does_not_hold_back_the_others() {
+    async fn one_missing_location_prevents_the_whole_upload() {
         let fake = FakeRclone::new("partial-missing");
         let present = fake.dir.join("here");
         std::fs::create_dir_all(&present).unwrap();
@@ -218,19 +195,14 @@ mod tests {
                     target(&fake.dir.join("elsewhere"), "there", "rel-there"),
                 ],
                 Some(&identity()),
+                async |_, _| panic!("partial saves must block publication"),
             )
             .await;
 
-        assert!(outcome.ok, "{outcome:?}");
-        assert_eq!(outcome.locations[0].action, "uploaded");
-        assert_eq!(outcome.locations[1].action, "skipped");
-
-        let packages = fake.package_names("demo");
-        let unpacked = fake.dir.join("check");
-        let manifest =
-            archive::extract(&fake.package_path("demo", &packages[0]), &unpacked).unwrap();
-        assert!(manifest.has_location("rel-here"));
-        assert!(!manifest.has_location("rel-there"));
+        assert!(!outcome.ok, "{outcome:?}");
+        assert!(outcome.error.unwrap().contains("elsewhere"));
+        assert!(fake.calls().is_empty());
+        assert!(fake.package_names("demo").is_empty());
     }
 
     #[tokio::test]
@@ -254,6 +226,7 @@ mod tests {
                 "demo",
                 &[target(&saves, "savedata", "rel-savedata")],
                 Some(&identity()),
+                async |_, _| panic!("failed transfer must block publication"),
             )
             .await;
 
@@ -264,45 +237,6 @@ mod tests {
         assert_eq!(
             fake.package_names("demo"),
             vec!["20260901T000000Z".to_string()]
-        );
-    }
-
-    #[tokio::test]
-    async fn retention_only_ever_deletes_our_own_old_packages() {
-        let fake = FakeRclone::new("prune-on-upload");
-        let saves = fake.dir.join("saves");
-        std::fs::create_dir_all(&saves).unwrap();
-        std::fs::write(saves.join("save.sav"), "one").unwrap();
-        for stamp in ["20260901T000000Z", "20260902T000000Z", "20260903T000000Z"] {
-            fake.put(&format!("kotori:bkt/prefix/games/demo/{stamp}.zip"), "old");
-        }
-        fake.put("kotori:bkt/prefix/games/demo/notes.txt", "not ours");
-
-        // 上传这一版之后一共四个包，保留两个：最老的两个该走。
-        let outcome = fake
-            .runner(2)
-            .upload(
-                "demo",
-                "Demo",
-                "demo",
-                &[target(&saves, "savedata", "rel-savedata")],
-                Some(&identity()),
-            )
-            .await;
-        assert!(outcome.ok, "{outcome:?}");
-
-        let left = fake.package_names("demo");
-        assert_eq!(left.len(), 2, "{left:?}");
-        assert_eq!(left[0], "20260903T000000Z", "{left:?}");
-        assert!(
-            !left
-                .iter()
-                .any(|name| name.starts_with("20260901") || name.starts_with("20260902")),
-            "the two oldest packages are the ones that go: {left:?}"
-        );
-        assert!(
-            fake.remote_exists("kotori:bkt/prefix/games/demo/notes.txt"),
-            "pruning must never touch an object it does not recognise"
         );
     }
 }

@@ -47,6 +47,10 @@ export global SyncBoard {
     // ⚠ 它曾在页面上叫 `sync-enabled`:那个前缀是为了躲开 ScrollView(std-widgets)
     // 自带的 `enabled`(重名编译器会拒绝)。全局没有这个包袱,所以这里就叫 `enabled`。
     in-out property <bool> enabled: false;
+    in-out property <bool> background-auto-sync: true;
+    in-out property <bool> background-toggle-available: false;
+    in-out property <string> background-setting-error: "";
+    in-out property <string> background-notice: "";
     in-out property <string> bucket: "";
     in-out property <string> prefix: "";
     in-out property <string> endpoint: "";
@@ -62,6 +66,7 @@ export global SyncBoard {
     in-out property <bool> connection-revealed: false;
 
     callback enabled-toggled(bool);
+    callback background-auto-sync-toggled(bool);
     callback engine-selected(string);
     callback field(int, string);
     callback browse-rclone-binary();

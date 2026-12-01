@@ -33,7 +33,7 @@ use crate::secrets::Keyring;
 pub use self::outcome::{GameOutcome, LocationOutcome};
 /// 启动前取回的结果（§6.5）：只有"真的铺了"才允许调用方去写基线。
 pub use self::pull::PullResult;
-pub(crate) use self::staging::sweep_stale;
+pub(crate) use self::staging::{is_sync_staging_dir, sweep_stale};
 
 mod identity;
 mod outcome;
@@ -73,6 +73,9 @@ pub const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 /// mid-write would upload a truncated save, and that truncated copy is what
 /// would come back on the next launch, so we wait a moment first.
 pub const SETTLE_DELAY: Duration = Duration::from_secs(3);
+
+// 索引的读-改-写在本机串行；Kopia 的发布源路径固定（快照保留策略依靠它分组）。
+static INDEX_UPDATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 打包与解包工作区的默认位置（`<数据目录>/sync`）。
 ///
@@ -149,6 +152,12 @@ impl Runner {
         Ok(format!("{} · {target}", self.backend.describe()))
     }
 
+    /// 显式上传允许首次初始化 Kopia 仓库，严格索引读取本身只读。
+    pub(crate) async fn prepare_upload(&self) -> Result<(), SyncError> {
+        self.ready()?;
+        self.backend.prepare_upload().await
+    }
+
     /// The version packages the cloud holds for a game, oldest first.
     ///
     /// `cloud_key` 是**这一款在云端的落点**（见 [`crate::config::GameConfig::cloud_dir`]），
@@ -167,16 +176,30 @@ impl Runner {
         self.backend.version_infos(cloud_key).await
     }
 
+    /// 直接核对远端版本，Kopia 每次使用独立的新缓存。
+    pub async fn version_infos_strict(
+        &self,
+        cloud_key: &str,
+    ) -> Result<Vec<crate::sync::VersionInfo>, SyncError> {
+        self.backend
+            .version_infos_strict(cloud_key, self.work_dir())
+            .await
+    }
+
     /// 云端索引现在的样子（合并快照 + 未合并增量的并集）；`None` = 桶里还没建过。
     ///
     /// ⚠ 这一条**不读身份卡**：一个桶一份索引就是为了把"列云端"从 N 次 restore 变成
     /// 一次读（见 `crate::sync::index`）。
     pub async fn read_index(&self) -> Result<Option<CloudIndex>, SyncError> {
         let bundle = self.backend.read_index(self.work_dir()).await?;
-        if bundle.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(bundle.merged_view()))
+        Ok((!bundle.is_empty()).then(|| bundle.merged_view()))
+    }
+
+    /// 判定自动同步能否继续时，直接从云端读取索引。
+    /// `None` 仅表示成功列举并确认没有索引；列举、读取或解析失败都返回错误。
+    pub async fn read_index_strict(&self) -> Result<Option<CloudIndex>, SyncError> {
+        let bundle = self.backend.read_index_strict(self.work_dir()).await?;
+        Ok((!bundle.is_empty()).then(|| bundle.merged_view()))
     }
 
     /// 把这几条改动并进云端索引，返回合并之后的并集。
@@ -184,15 +207,39 @@ impl Runner {
     /// 顺序是**先写增量、再写合并快照**（见 `crate::sync::index`）：这么写，两台机器同时
     /// 同步也不会互相抹掉条目 —— 谁也覆盖不了谁，读的时候一定能把没并上的那条捡回来。
     ///
-    /// 索引是加速用的**镜像**，不是真相（真相是身份卡）：所以调用方应当把这里的失败
-    /// 当成"这一次没记上"，**绝不能让上传失败**。
+    /// 用于深扫修复及删除等维护路径。存档上传走 [`Self::update_index_strict`]。
     pub async fn update_index(
         &self,
         machine_id: &str,
         changes: Vec<IndexGame>,
     ) -> Result<CloudIndex, SyncError> {
-        let work_dir = self.work_dir().to_path_buf();
-        let bundle = self.backend.read_index(&work_dir).await?;
+        self.update_index_with_policy(machine_id, changes, false)
+            .await
+    }
+
+    /// 发布存档上传的索引更新。严格重读合并基准，避免用不完整的索引发布。
+    pub async fn update_index_strict(
+        &self,
+        machine_id: &str,
+        changes: Vec<IndexGame>,
+    ) -> Result<CloudIndex, SyncError> {
+        self.update_index_with_policy(machine_id, changes, true)
+            .await
+    }
+
+    async fn update_index_with_policy(
+        &self,
+        machine_id: &str,
+        changes: Vec<IndexGame>,
+        strict: bool,
+    ) -> Result<CloudIndex, SyncError> {
+        let _guard = INDEX_UPDATE.lock().await;
+        let work_dir = self.work_dir();
+        let bundle = if strict {
+            self.backend.read_index_strict(work_dir).await?
+        } else {
+            self.backend.read_index(work_dir).await?
+        };
         let mut union = bundle.merged_view();
         if changes.is_empty() {
             return Ok(union);
@@ -224,6 +271,11 @@ impl Runner {
                     // "这次没算"），版本名变了则它在上面已经把旧值清掉了（旧值描述的
                     // 是上一版，留着就是自相矛盾）。
                     if change.latest_digest.is_some() {
+                        if change.save_paths.is_some()
+                            || change.latest_digest != existing.latest_digest
+                        {
+                            existing.save_paths = change.save_paths.clone();
+                        }
                         existing.set_digest(change.latest_digest.clone());
                     }
                     // "词条被删过"这件事也要跟着走：重新上传时传进来的 `change` 是
@@ -237,11 +289,12 @@ impl Runner {
                 }
             }
         }
+        union.refresh_format();
         union.sort();
 
         let name = crate::sync::index::delta_name(machine_id, &crate::sync::index::stamp());
         self.backend
-            .write_index_delta(&name, &CloudIndex::delta(touched), &work_dir)
+            .write_index_delta(&name, &CloudIndex::delta(touched), work_dir)
             .await?;
 
         let mut main = union.clone();
@@ -250,7 +303,7 @@ impl Runner {
             main.mark_merged(already);
         }
         main.mark_merged(&name);
-        self.backend.write_index_main(&main, &work_dir).await?;
+        self.backend.write_index_main(&main, work_dir).await?;
         Ok(union)
     }
 

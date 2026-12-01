@@ -31,6 +31,7 @@ slint::include_modules!();
 mod app;
 mod backend;
 mod crash;
+mod daemon_startup;
 // 调试面板（设置页那一块「调试」）：**只在 `debug-panels` 构建里存在**（见 `debug.rs`
 // 的文件头）。默认关，只在 CI 的 Linux 交付产物 job 里开。
 #[cfg(feature = "debug-panels")]
@@ -41,6 +42,7 @@ mod message;
 mod model;
 mod parse;
 mod render;
+mod root_saves;
 mod snapshot;
 mod task;
 mod tasks;
@@ -81,14 +83,6 @@ pub fn run() -> anyhow::Result<()> {
             format!("写不进 {}（目录不可写）", crash_log.display())
         }
     );
-
-    let socket = crate::config::socket_path();
-
-    // Make sure the daemon is up; if it cannot be started the UI still opens
-    // and simply reports「未连接」.
-    if let Err(e) = crate::daemon::ensure_running(&socket) {
-        tracing::warn!("{e}");
-    }
 
     // 没有 GPU 的机器上 femtovg 会在建窗口那一刻失败(见 `backend`),这里负责换软件
     // 渲染重开一次,而不是让用户对着 "Could not locate glCreateShader symbol" 发呆。

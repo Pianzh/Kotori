@@ -64,11 +64,20 @@ pub fn index_delta_path(settings: &SyncConfig, name: &str) -> String {
     format!("{}/{}", index_log_path(settings), name)
 }
 
+/// Keep the historical `.` package key; restores still filter its file entries.
+pub(crate) const ROOT_SAVE_KEY: &str = "rel-save";
+
 /// A stable, readable directory name for one save location.
 ///
 /// Derived from the location description (not its index) so that reordering
 /// the list in the UI cannot scramble what is already in the cloud.
 pub fn save_key(save: &crate::config::SavePath) -> String {
+    let kind = match save.kind {
+        crate::config::SavePathKind::Windows => "win",
+        crate::config::SavePathKind::Relative => "rel",
+        crate::config::SavePathKind::Absolute => "abs",
+        crate::config::SavePathKind::RootWhitelist => return ROOT_SAVE_KEY.to_owned(),
+    };
     let mut key: String = save
         .path
         .chars()
@@ -88,11 +97,6 @@ pub fn save_key(save: &crate::config::SavePath) -> String {
         "save".to_string()
     } else {
         key
-    };
-    let kind = match save.kind {
-        crate::config::SavePathKind::Windows => "win",
-        crate::config::SavePathKind::Relative => "rel",
-        crate::config::SavePathKind::Absolute => "abs",
     };
     // Keep it readable but bounded, and disambiguate kinds that could collide.
     let short: String = key.chars().take(48).collect();

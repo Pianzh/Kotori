@@ -32,6 +32,51 @@ impl Runner {
         local_cloud_id: Option<&str>,
         version: Option<&str>,
     ) -> GameOutcome {
+        self.restore_inner(
+            game_id,
+            name,
+            cloud_key,
+            targets,
+            local_cloud_id,
+            version,
+            None,
+        )
+        .await
+    }
+
+    /// Restore the exact cloud version selected at the conflict prompt.
+    pub(crate) async fn restore_scoped(
+        &self,
+        game_id: &str,
+        name: &str,
+        cloud_key: &str,
+        targets: &[SaveTarget],
+        local_cloud_id: &str,
+        (stamp, digest, scope): (&str, &str, &crate::sync::root_scope::RootScope),
+    ) -> GameOutcome {
+        self.restore_inner(
+            game_id,
+            name,
+            cloud_key,
+            targets,
+            Some(local_cloud_id),
+            Some(stamp),
+            Some((digest, scope)),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn restore_inner(
+        &self,
+        game_id: &str,
+        name: &str,
+        cloud_key: &str,
+        targets: &[SaveTarget],
+        local_cloud_id: Option<&str>,
+        version: Option<&str>,
+        expected: Option<(&str, &crate::sync::root_scope::RootScope)>,
+    ) -> GameOutcome {
         if let Err(error) = self.ready() {
             return GameOutcome::failed(game_id, name, error.to_string());
         }
@@ -87,11 +132,46 @@ impl Runner {
                 format!("{refusal}（云端那一版是 {stamp}）"),
             );
         }
+        if let Some((_, scope)) = expected
+            && manifest.save_paths.as_ref() != Some(scope)
+        {
+            return GameOutcome::failed(game_id, name, "云版本的白名单与索引不一致，已跳过恢复");
+        }
+        if targets.iter().any(|target| target.root_rules.is_some())
+            && let Some(digest) = expected
+                .map(|(digest, _)| digest)
+                .or(manifest.digest.as_deref())
+            && let Err(error) = archive::verify_unpacked(&staging.unpacked(), &manifest, digest)
+        {
+            return GameOutcome::failed(game_id, name, format!("云端 {stamp} 校验失败：{error}"));
+        }
         // 用户点了"恢复"：以云端为准，本机更新的也盖掉。
         let plan = match archive::plan(&manifest, targets, Merge::Replace) {
             Ok(plan) => plan,
             Err(error) => return GameOutcome::failed(game_id, name, error),
         };
+        if expected.is_some() && !plan.extras.is_empty() {
+            return GameOutcome::failed(
+                game_id,
+                name,
+                "本机仍有云版本没有的已登记文件，无法安全对齐",
+            );
+        }
+        if expected.is_some()
+            && !self
+                .version_infos_strict(cloud_key)
+                .await
+                .is_ok_and(|versions| {
+                    versions.last().is_some_and(|version| version.name == stamp)
+                        && versions
+                            .iter()
+                            .filter(|version| version.name == stamp)
+                            .count()
+                            == 1
+                })
+        {
+            return GameOutcome::failed(game_id, name, "云端存档已变化，请重新核对后再恢复");
+        }
         if let Err(error) = staging.lay_down(targets, &plan) {
             return GameOutcome::failed(game_id, name, format!("写入本机存档失败: {error}"));
         }
@@ -99,6 +179,15 @@ impl Runner {
         let outcomes = targets
             .iter()
             .map(|target| {
+                if target.root_rules.is_some()
+                    && !plan.take.iter().any(|entry| entry.key == target.key)
+                {
+                    return LocationOutcome::new(
+                        target,
+                        "skipped",
+                        "云版本中没有匹配根目录白名单的文件",
+                    );
+                }
                 if !manifest.has_location(&target.key) {
                     return LocationOutcome::new(target, "skipped", "云端还没有这个位置的存档");
                 }
@@ -128,9 +217,12 @@ impl Runner {
     ///
     /// Never touches local files, and never touches a cloud object that does not
     /// look like one of our own packages.
-    pub async fn prune(&self, cloud_key: &str) -> Result<Vec<String>, SyncError> {
-        let stamps = self.packages(cloud_key).await?;
-        let doomed = prune_plan(&stamps, self.settings.keep_versions);
+    pub async fn prune(
+        &self,
+        cloud_key: &str,
+        stamps: &[String],
+    ) -> Result<Vec<String>, SyncError> {
+        let doomed = prune_plan(stamps, self.settings.keep_versions);
         for stamp in &doomed {
             self.remove_version(cloud_key, stamp).await?;
             tracing::info!("{cloud_key}: 已删除旧版本 {stamp}");
@@ -248,6 +340,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn historical_root_restore_creates_only_matching_files() {
+        use crate::config::RootSaveRule;
+
+        let fake = FakeRclone::new("restore-historical-root");
+        let cloud = fake.dir.join("cloud");
+        std::fs::create_dir_all(cloud.join("saves/nested")).unwrap();
+        std::fs::write(cloud.join("saves/slot123.bin"), "cloud save").unwrap();
+        std::fs::write(cloud.join("saves/nested/slot8.bin"), "nested").unwrap();
+        std::fs::write(cloud.join("game.exe"), "cloud executable").unwrap();
+        let stamp = "20260901T000000Z";
+        let zip = fake.dir.join("history.zip");
+        archive::pack(
+            &zip,
+            &[target(&cloud, ".", "rel-save")],
+            chrono::Utc::now(),
+            Some(&identity()),
+        )
+        .unwrap();
+        fake.put_package("demo", stamp, &zip);
+
+        let game = fake.dir.join("game");
+        std::fs::create_dir(&game).unwrap();
+        std::fs::write(game.join("game.exe"), "local executable").unwrap();
+        let mut scoped = target(&game, ".", "rel-save");
+        scoped.root_rules = Some(vec![RootSaveRule::Numbered {
+            path: "saves/slot{数字}.bin".into(),
+        }]);
+        let outcome = fake
+            .runner(0)
+            .restore(
+                "demo",
+                "Demo",
+                "demo",
+                &[scoped],
+                Some(CLOUD_ID),
+                Some(stamp),
+            )
+            .await;
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(
+            std::fs::read_to_string(game.join("saves/slot123.bin")).unwrap(),
+            "cloud save"
+        );
+        assert_eq!(
+            std::fs::read_to_string(game.join("game.exe")).unwrap(),
+            "local executable"
+        );
+        assert!(!game.join("saves/nested").exists());
+    }
+
+    #[tokio::test]
     async fn extra_local_files_are_listed_and_never_deleted() {
         let fake = FakeRclone::new("restore-extras");
         let cloud = fake.dir.join("cloud");
@@ -315,7 +458,11 @@ mod tests {
         }
         fake.put("kotori:bkt/prefix/games/demo/notes.txt", "not ours");
 
-        let removed = fake.runner(2).prune("demo").await.unwrap();
+        let removed = fake
+            .runner(2)
+            .prune("demo", &fake.package_names("demo"))
+            .await
+            .unwrap();
         assert_eq!(removed, vec!["20260901T000000Z".to_string()]);
         assert_eq!(
             fake.package_names("demo"),
@@ -337,10 +484,23 @@ mod tests {
             fake.put(&format!("kotori:bkt/prefix/games/demo/{stamp}.zip"), "old");
         }
 
-        assert!(fake.runner(0).prune("demo").await.unwrap().is_empty());
+        let stamps = fake.package_names("demo");
+        assert!(
+            fake.runner(0)
+                .prune("demo", &stamps)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(fake.calls_matching("deletefile").is_empty());
         // 保留窗口比版本数大：什么都不该删。
-        assert!(fake.runner(5).prune("demo").await.unwrap().is_empty());
+        assert!(
+            fake.runner(5)
+                .prune("demo", &stamps)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(fake.calls_matching("deletefile").is_empty());
     }
 

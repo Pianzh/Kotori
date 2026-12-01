@@ -54,11 +54,18 @@ impl ConfigSources {
 
 impl Daemon {
     pub(super) async fn rpc_status(&self) -> Result<Value, String> {
-        let games = self.config.read().await.games.len();
+        let (games, background_auto_sync) = {
+            let config = self.config.read().await;
+            (config.games.len(), config.sync.background_auto_sync)
+        };
         let sessions = self.engine.list_sessions().await;
         Ok(json!({
             "running": true,
+            "protocol_revision": crate::rpc::PROTOCOL_REVISION,
+            "sync_busy": self.background_sync.is_busy(),
             "games": games,
+            "background_auto_sync": background_auto_sync,
+            "background_sync": self.background_sync.status(),
             // 实际生效的那份配置(二进制同目录优先,见 `config::config_path`),
             // `kotori status` 打印整个回包,用户由此知道配置与日志在哪。
             "config_path": self.config_path.read().await.display().to_string(),

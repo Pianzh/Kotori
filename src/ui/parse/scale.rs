@@ -111,6 +111,7 @@ mod tests {
             launch_args_original: String::new(),
             save_paths: Vec::new(),
             save_paths_original: Vec::new(),
+            root_save_editor: Default::default(),
             direct_launch: false,
             direct_launch_original: false,
             auto_watch: false,

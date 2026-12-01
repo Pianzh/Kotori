@@ -17,6 +17,7 @@ use crate::ui::test_support::{sync_payload, sync_status_fixture, ui_game};
 mod add;
 mod banner;
 mod cloud;
+mod save_layout;
 mod settings;
 mod versions;
 
@@ -157,6 +158,7 @@ fn library_and_sync_pages_render_without_a_display() {
                 kind: (*kind).to_string(),
                 path: format!("/{kind}"),
                 exclude: "*.log".into(),
+                rules: vec![],
             })
             .collect(),
         ..Draft::from_game(&ui_game())
@@ -424,6 +426,7 @@ fn library_and_sync_pages_render_without_a_display() {
                 kind: (*kind).to_string(),
                 path: format!("/{kind}"),
                 exclude: "*.log, cache/".into(),
+                rules: vec![],
             })
             .collect(),
         ..Draft::from_game(&ui_game())

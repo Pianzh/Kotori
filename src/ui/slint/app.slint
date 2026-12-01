@@ -22,11 +22,12 @@ import { SyncAskDialog, SyncAskState } from "widgets/sync-ask.slint";
 import { CloudPage, CloudBoard } from "pages/cloud.slint";
 import { CloudVersionBoard } from "pages/cloud-version.slint";
 import { GameSyncBoard } from "pages/game-sync.slint";
+import { RootSaveBoard } from "pages/root-saves.slint";
 import { GameVersionsBoard } from "pages/game-versions.slint";
 import { SyncBoard } from "state/sync-board.slint";
 import { SyncBannerBoard } from "widgets/sync-banner.slint";
 // 再导出一次是**给 Rust 看的**:只有主文件导出过的全局才生成 `window.global::<…>()`。
-export { ProcessPickerState, SyncAskState, CloudBoard, CloudVersionBoard, AddMatchBoard, CloudPickerState, GameSyncBoard, GameVersionsBoard, SyncBoard, SyncBannerBoard }
+export { ProcessPickerState, SyncAskState, CloudBoard, CloudVersionBoard, AddMatchBoard, CloudPickerState, GameSyncBoard, GameVersionsBoard, SyncBoard, SyncBannerBoard, RootSaveBoard }
 
 export component AppWindow inherits Window {
     title: "Kotori";
@@ -43,8 +44,9 @@ export component AppWindow inherits Window {
     background: Tokens.base;
 
     in-out property <string> ui-font: "Microsoft YaHei UI";
+    in-out property <length> ui-font-size: 14px;
     default-font-family: root.ui-font;
-    default-font-size: 14px;
+    default-font-size: root.ui-font-size;
 
     // ── 外壳 ──────────────────────────────────────────────────────────────
     in-out property <int> tab: 0;                    // 0 游戏库 / 1 添加游戏 / 2 云端存档 / 3 云同步 / 4 设置
@@ -54,6 +56,12 @@ export component AppWindow inherits Window {
     in-out property <bool> can-reconnect: false;
     in-out property <string> error: "";
     in-out property <bool> loading: false;
+    private property <bool> background-notice-expired: false;
+    background-notice-timer := Timer {
+        interval: 3s;
+        running: SyncBoard.background-notice != "" && !root.background-notice-expired;
+        triggered => { root.background-notice-expired = true; }
+    }
     /// 底部状态栏：现在正在做什么（空 = 空闲）。
     ///
     /// 用户 2026-09-28："我建议在最下面，添加 kotori 当前状态，比如正在拉取云端配置就显示
@@ -277,6 +285,21 @@ export component AppWindow inherits Window {
                                 label: "重试";
                                 button-width: 76px;
                                 clicked => { root.refresh(); }
+                            }
+                        }
+                    }
+
+                    if background-notice-timer.running : background-notice-banner := Rectangle {
+                        height: background-layout.preferred-height;
+                        background: #3a2222;
+                        border-radius: Tokens.radius-card;
+                        background-layout := VerticalLayout {
+                            padding: 12px;
+                            Text {
+                                text: SyncBoard.background-notice;
+                                font-size: 13px;
+                                color: Tokens.danger;
+                                wrap: word-wrap;
                             }
                         }
                     }

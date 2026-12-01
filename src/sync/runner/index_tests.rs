@@ -3,9 +3,12 @@
 //! 全部跑在假 rclone 上（桶就是磁盘上一个目录），所以"两台机器共用一个桶"就是两个
 //! `Runner` 指着同一个夹具 —— 真机上那件事（同时同步）在这里可以逐条摆出来。
 
-use crate::sync::index::{CloudIndex, IndexBundle, IndexGame, delta_name, is_delta_name};
-use crate::sync::index_main_path;
+use crate::sync::index::{
+    CloudIndex, INDEX_FORMAT, IndexBundle, IndexGame, delta_name, is_delta_name,
+};
+use crate::sync::remote_paths::index_root;
 use crate::sync::runner::testing::FakeRclone;
+use crate::sync::{index_delta_path, index_log_path, index_main_path};
 
 fn entry(cloud_id: &str, key: &str, name: &str, machine: &str, fingerprint: &str) -> IndexGame {
     let mut identity = crate::sync::cloud::GameIdentity::new(cloud_id, name);
@@ -265,4 +268,151 @@ async fn a_corrupt_index_is_treated_as_missing_and_can_be_rebuilt() {
     let main = main_on_disk(&fake).expect("该重写出一份好的合并快照");
     assert_eq!(main.len(), 2);
     assert!(main.merged.iter().any(|name| name == &delta));
+}
+
+#[tokio::test]
+async fn strict_rclone_requires_both_listings_to_succeed_before_reporting_absence() {
+    let fake = FakeRclone::new("index-strict-empty");
+    let runner = fake.runner(0);
+    assert!(runner.read_index_strict().await.unwrap().is_none());
+    assert_eq!(fake.calls().len(), 2);
+    assert!(fake.calls().iter().all(|call| call.contains("lsjson")));
+
+    let settings = fake.settings(0);
+    for remote in [index_root(&settings), index_log_path(&settings)] {
+        fake.fail_on(&format!("lsjson --files-only {remote}"));
+        let error = runner.read_index_strict().await.unwrap_err();
+        assert!(error.to_string().contains("rclone lsjson"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn strict_rclone_rejects_corrupt_main_and_bad_or_disappearing_unmerged_deltas() {
+    let fake = FakeRclone::new("index-strict-corrupt");
+    let runner = fake.runner(0);
+    let settings = fake.settings(0);
+    let main = index_main_path(&settings);
+    let name = delta_name("machine-z", "20260923T101500123Z");
+    let delta = index_delta_path(&settings, &name);
+
+    fake.put(&main, "not json");
+    let error = runner.read_index_strict().await.unwrap_err().to_string();
+    assert!(
+        error.contains("kotori-index.json") && error.contains("读不懂"),
+        "{error}"
+    );
+    let updates = vec![entry("c1", "one", "一", "machine-a", "v1:10:aa")];
+    assert!(
+        runner
+            .update_index_strict("machine-a", updates)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(fake.bucket_path(&main)).unwrap(),
+        "not json"
+    );
+    assert!(
+        fake.calls_matching("copyto ")
+            .iter()
+            .all(|call| call.starts_with("copyto kotori:"))
+    );
+    assert!(runner.read_index().await.unwrap().is_none());
+
+    let mut index = CloudIndex::new();
+    index.format = 1;
+    fake.put(&main, &serde_json::to_string(&index).unwrap());
+    index.format = INDEX_FORMAT + 1;
+    fake.put(&delta, &serde_json::to_string(&index).unwrap());
+    let error = runner.read_index_strict().await.unwrap_err().to_string();
+    assert!(
+        error.contains(&name) && error.contains("格式不认识"),
+        "{error}"
+    );
+
+    // 列得出增量名；等下载时它才消失。不能把它当作没有增量。
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = copyto ] && [ \"$2\" = '{delta}' ]; then rm -- '{}'; fi\nexec '{}' \"$@\"\n",
+        fake.bucket_path(&delta).display(),
+        fake.bin.display(),
+    );
+    let binary = fake.dir.join("disappear");
+    crate::secrets::testing::write_executable(&binary, &script);
+    let runner = super::Runner::with_binary(binary, settings, fake.keyring())
+        .with_work_dir(fake.dir.join("work"));
+    let error = runner.read_index_strict().await.unwrap_err().to_string();
+    assert!(error.contains("rclone copyto"), "{error}");
+    assert!(!fake.remote_exists(&delta));
+}
+
+#[tokio::test]
+async fn strict_rclone_merges_fresh_metadata_in_isolated_paths_and_skips_merged_deltas() {
+    let fake = FakeRclone::new("index-strict-isolated");
+    let runner = fake.runner(0);
+    let settings = fake.settings(0);
+    let merged = delta_name("machine-a", "20260923T101500123Z");
+    let needed = delta_name("machine-b", "20260923T101500123Z");
+    let mut main = CloudIndex::delta(vec![entry("c1", "one", "一", "machine-a", "v1:10:aa")]);
+    main.mark_merged(&merged);
+    let delta = CloudIndex::delta(vec![entry("c2", "two", "二", "machine-b", "v1:20:bb")]);
+    fake.put(
+        &index_main_path(&settings),
+        &serde_json::to_string(&main).unwrap(),
+    );
+    fake.put(
+        &index_delta_path(&settings, &needed),
+        &serde_json::to_string(&delta).unwrap(),
+    );
+    fake.put(&index_delta_path(&settings, &merged), "not json");
+    fake.put(
+        &format!("{}/notes.json", index_log_path(&settings)),
+        "not json",
+    );
+
+    let (left, right) = tokio::join!(runner.read_index_strict(), runner.read_index_strict());
+    for read in [left, right] {
+        let index = read.unwrap().unwrap();
+        assert_eq!(index.len(), 2);
+        assert!(has(&index, "c1") && has(&index, "c2"));
+    }
+    let downloads = fake.calls_matching("copyto ");
+    assert_eq!(downloads.len(), 4, "{downloads:?}");
+    let destinations: std::collections::HashSet<_> = downloads
+        .iter()
+        .map(|call| call.rsplit_once(' ').unwrap().1)
+        .collect();
+    assert_eq!(destinations.len(), 4, "{downloads:?}");
+    assert_eq!(std::fs::read_dir(fake.dir.join("work")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn parallel_runners_publish_each_change_from_its_own_update() {
+    let fake = FakeRclone::new("index-parallel-update");
+    let first = fake.runner(0);
+    let second = fake.runner(0);
+    let (left, right) = tokio::join!(
+        first.update_index(
+            "machine-a",
+            vec![entry("c1", "one", "一", "machine-a", "v1:10:aa")]
+        ),
+        second.update_index(
+            "machine-a",
+            vec![entry("c2", "two", "二", "machine-a", "v1:20:bb")]
+        ),
+    );
+    assert!(has(&left.unwrap(), "c1"));
+    assert!(has(&right.unwrap(), "c2"));
+
+    let main = main_on_disk(&fake).unwrap();
+    assert!(has(&main, "c1") && has(&main, "c2"));
+    assert_eq!(main.merged.len(), 2);
+    let mut published = Vec::new();
+    for name in main.merged {
+        let path = fake.bucket_path(&index_delta_path(&fake.settings(0), &name));
+        let delta: CloudIndex = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(delta.len(), 1);
+        published.push(delta.games[0].identity.cloud_id.clone());
+    }
+    published.sort();
+    assert_eq!(published, ["c1", "c2"]);
 }

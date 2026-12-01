@@ -15,8 +15,7 @@ pub(super) struct Gathered {
     pub entries: Vec<Entry>,
     /// 这一版包含哪些存档位置（目录在，哪怕空着）。
     pub locations: Vec<String>,
-    /// 本机根本没有的存档位置。报告成 `skipped`，不是错误：一台机器上没装
-    /// 某个位置（只在 Windows 上才有的那个目录）是正常的。
+    /// 本机没有的存档位置，由调用方决定如何处理。
     pub missing: Vec<String>,
     /// 被排除规则挡下的文件数，只用于日志。
     pub excluded: usize,
@@ -34,8 +33,11 @@ pub(super) fn gather(targets: &[SaveTarget]) -> Result<Gathered, String> {
 
     let mut entries = Vec::with_capacity(files.len());
     for (key, absolute, relative) in &files {
-        let meta = std::fs::metadata(absolute)
+        let meta = std::fs::symlink_metadata(absolute)
             .map_err(|e| format!("读取 {} 失败: {e}", absolute.display()))?;
+        if !meta.is_file() || crate::sync::root_whitelist::is_link(&meta) {
+            return Err(format!("收集期间存档文件发生变化：{}", absolute.display()));
+        }
         entries.push(Entry {
             key: key.clone(),
             path: relative.clone(),
@@ -69,9 +71,34 @@ pub(super) fn collect_all(
 ) -> Result<Vec<(String, PathBuf, String)>, String> {
     let mut files = Vec::new();
     for target in targets {
-        if !target.local.is_dir() {
-            missing.push(target.key.clone());
+        if let Some(rules) = &target.root_rules {
+            let selected = crate::sync::root_whitelist::collect(&target.local, rules)?;
+            if selected.missing_required || selected.files.is_empty() {
+                missing.push(target.key.clone());
+            }
+            if !selected.files.is_empty() {
+                locations.push(target.key.clone());
+                for relative in selected.files {
+                    let absolute =
+                        crate::sync::root_whitelist::checked_file(&target.local, &relative)?;
+                    files.push((target.key.clone(), absolute, relative));
+                }
+            }
             continue;
+        }
+        match std::fs::metadata(&target.local) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                missing.push(target.key.clone());
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(target.key.clone());
+                continue;
+            }
+            Err(error) => {
+                return Err(format!("无法读取目录 {}: {error}", target.local.display()));
+            }
         }
         locations.push(target.key.clone());
         let (found, skipped) = collect_files(&target.local, &target.exclude)?;
@@ -81,6 +108,21 @@ pub(super) fn collect_all(
         }
     }
     Ok(files)
+}
+
+pub(super) fn read_selected(
+    targets: &[SaveTarget],
+    key: &str,
+    absolute: &Path,
+    relative: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(target) = targets
+        .iter()
+        .find(|target| target.key == key && target.root_rules.is_some())
+    {
+        return crate::sync::root_whitelist::read_file(&target.local, relative);
+    }
+    std::fs::read(absolute).map_err(|error| format!("读取 {} 失败: {error}", absolute.display()))
 }
 
 /// 递归收集一个目录下的所有普通文件，返回 `(绝对路径, 相对路径)` 与"被排除的数量"。

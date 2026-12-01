@@ -25,6 +25,7 @@
 #![allow(dead_code)]
 
 use super::baseline::Baseline;
+use super::root_scope::RootScope;
 
 /// 读不到云端索引时 [`Decision::NoSync`] 的理由（判定表第 1 格）。
 pub const NO_INDEX_REASON: &str = "读不到云端索引";
@@ -83,6 +84,100 @@ pub enum Decision {
     Ask { kind: ConflictKind },
     /// 本次不自动同步（也**不许**在退出时自动上传，见 §6.6 闸门 b）。
     NoSync { reason: String },
+}
+
+/// Root-whitelist versions are compared as (scope, content). An old mtime can't
+/// authorize a transfer; in particular it may describe a different set of files.
+pub fn decide_scoped(
+    local: &LocalState<'_>,
+    local_scope: Option<&RootScope>,
+    baseline: Option<&Baseline>,
+    cloud: &CloudState<'_>,
+    cloud_scope: Option<&RootScope>,
+) -> Decision {
+    let baseline_scope = baseline.and_then(|old| old.save_paths.as_ref());
+    if local_scope.is_none() && cloud_scope.is_none() && baseline_scope.is_none() {
+        return decide(local, baseline, cloud);
+    }
+    let (stamp, remote) = match cloud {
+        CloudState::Known {
+            stamp,
+            digest: Some(digest),
+        } => (*stamp, *digest),
+        CloudState::None if baseline.is_some() => return scope_unresolved(),
+        _ => return decide(local, baseline, cloud),
+    };
+
+    if baseline.is_some_and(|old| {
+        old.stamp == stamp && (old.digest != remote || baseline_scope != cloud_scope)
+    }) {
+        return scope_unresolved();
+    }
+
+    if let Some(old) = baseline
+        && cloud_scope.is_none()
+        && (old.save_paths.is_some() || (local_scope.is_some() && old.stamp != stamp))
+    {
+        if old.save_paths.is_some() && local_scope == baseline_scope && local.digest.is_none() {
+            return Decision::Confirm {
+                stamp: stamp.into(),
+            };
+        }
+        let local_moved = local_scope != baseline_scope
+            || local.digest.is_some_and(|digest| digest != old.digest);
+        if local_moved && stamp != old.stamp {
+            return Decision::Ask {
+                kind: ConflictKind::BothChanged,
+            };
+        }
+        return scope_unresolved();
+    }
+    if baseline.is_none() && local_scope != cloud_scope {
+        return scope_unresolved();
+    }
+    let cloud_unchanged =
+        baseline.is_some_and(|old| old.digest == remote && baseline_scope == cloud_scope);
+    let local_unchanged = baseline.is_some_and(|old| {
+        baseline_scope == local_scope && local.digest == Some(old.digest.as_str())
+    });
+    if local_unchanged && cloud_unchanged {
+        return Decision::Nothing;
+    }
+    if local_scope == cloud_scope && local.digest == Some(remote) {
+        return Decision::AdoptBaseline {
+            stamp: stamp.into(),
+            digest: remote.into(),
+        };
+    }
+    if cloud_unchanged && local_scope != baseline_scope {
+        return Decision::UploadLater;
+    }
+    if local.digest.is_none() {
+        return Decision::Confirm {
+            stamp: stamp.into(),
+        };
+    }
+    match baseline {
+        None => Decision::Ask {
+            kind: ConflictKind::NoBaseline,
+        },
+        Some(_) if cloud_unchanged => Decision::UploadLater,
+        Some(_) if local_unchanged => match (local_scope, cloud_scope) {
+            (Some(local), Some(remote)) if remote.is_within(local) => Decision::Pull {
+                stamp: stamp.into(),
+            },
+            _ => scope_unresolved(),
+        },
+        Some(_) => Decision::Ask {
+            kind: ConflictKind::BothChanged,
+        },
+    }
+}
+
+fn scope_unresolved() -> Decision {
+    Decision::NoSync {
+        reason: "云端存档范围缺失、切换了模式或超出本机登记，请先核对存档配置".into(),
+    }
 }
 
 /// 三方比一比，给出该干什么（纯函数）。

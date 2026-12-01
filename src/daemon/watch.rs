@@ -109,12 +109,16 @@ impl Daemon {
                         continue;
                     }
                     match this.start_auto_watch(&game).await {
-                        Ok(session_id) => {
+                        Ok(Some(session_id)) => {
                             tracing::info!(
                                 "自动追踪:{}（{}）已经在跑,开一个观测会话 {session_id}",
                                 game.id,
                                 game.name
                             );
+                            claimed.push(game.exe.clone());
+                            first_seen.remove(&game.id);
+                        }
+                        Ok(None) => {
                             claimed.push(game.exe.clone());
                             first_seen.remove(&game.id);
                         }
@@ -182,7 +186,18 @@ impl Daemon {
     }
 
     /// 替一款已经在跑的游戏开观测会话:什么都不启动,只跟着它。
-    async fn start_auto_watch(&self, game: &Watched) -> Result<String, String> {
+    async fn start_auto_watch(&self, game: &Watched) -> Result<Option<String>, String> {
+        let _foreground = self.background_sync.foreground().await;
+        let _target = self.background_sync.target.read().await;
+        if self.engine.list_sessions().await.iter().any(|session| {
+            session.game_id.as_deref() == Some(game.id.as_str())
+                || session
+                    .exe_path
+                    .as_ref()
+                    .is_some_and(|exe| crate::util::same_file(exe, &game.exe))
+        }) {
+            return Ok(None);
+        }
         let exe = game.exe.to_string_lossy().to_string();
         let spec = LaunchSpec {
             game_id: &game.id,
@@ -211,6 +226,6 @@ impl Daemon {
         // ⚠ 它可能会读一次云端索引（本机还没有缓存时）—— 这是这条路上唯一一次网络往返，
         // 上限是 `CHECK_TIMEOUT`；那点延迟换的是"这一局的退出到底传不传"这个判决。
         self.settle_from_observation(&game.id).await;
-        Ok(session.session_id)
+        Ok(Some(session.session_id))
     }
 }

@@ -110,25 +110,59 @@ pub(super) fn lock_path(_socket_path: &Path) -> PathBuf {
 ///
 /// `flock` 由内核持有,进程没了(SIGKILL 也算)锁就没了,所以崩溃的守护进程不会
 /// 挡住继任者,锁文件本身可以一直留着(它是空的,而且在 runtime 目录里)。
-#[cfg(unix)]
 pub(super) fn claim_socket(lock_path: &Path) -> anyhow::Result<std::fs::File> {
+    try_claim_lock(lock_path)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "已经有一个守护进程在跑（它占着 {}），不会抢占端点；要更换请先运行 `kotori shutdown`。",
+            lock_path.display()
+        )
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn try_gui_startup_lock(socket: &Path) -> std::io::Result<Option<std::fs::File>> {
+    try_claim_lock(&lock_path(socket).with_extension("gui-startup.lock"))
+}
+
+#[cfg(windows)]
+pub(crate) fn try_gui_startup_lock(
+    socket: &Path,
+) -> std::io::Result<Option<tokio::net::windows::named_pipe::NamedPipeServer>> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    // 用同一管道命名空间协调，配置目录不同的两份便携 GUI 也会互斥。
+    let name = format!("{}-gui-startup", socket.display());
+    match ServerOptions::new().first_pipe_instance(true).create(name) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(error) if error.raw_os_error() == Some(5) => Ok(None), // 实例已存在时返回 ERROR_ACCESS_DENIED
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn daemon_lock_released(socket: &Path) -> std::io::Result<bool> {
+    Ok(try_claim_lock(&lock_path(socket))?.is_some())
+}
+
+#[cfg(unix)]
+fn try_claim_lock(lock_path: &Path) -> std::io::Result<Option<std::fs::File>> {
     use std::os::unix::io::AsRawFd;
 
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(lock_path)
-        .map_err(|e| anyhow::anyhow!("无法创建锁文件 {}: {e}", lock_path.display()))?;
-    let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    if !taken {
-        anyhow::bail!(
-            "已经有一个守护进程在跑（它占着 {}）。两个守护进程会同时写同一份配置，\
-             所以这里不去抢它的 socket；要换掉它先跑 `kotori shutdown`。",
-            lock_path.display()
-        );
+        .open(lock_path)?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
     }
-    Ok(file)
+    let error = std::io::Error::last_os_error();
+    match error.kind() {
+        std::io::ErrorKind::WouldBlock => Ok(None),
+        _ => Err(error),
+    }
 }
 
 /// Windows 版:没有 `flock`,用"独占打开"换到同样的保证。
@@ -136,13 +170,13 @@ pub(super) fn claim_socket(lock_path: &Path) -> anyhow::Result<std::fs::File> {
 /// 句柄随进程退出被系统关掉 —— 崩溃的守护进程不会挡住继任者,和 flock 的内核
 /// 语义一致 —— 所以锁文件可以一直留着。
 #[cfg(windows)]
-pub(super) fn claim_socket(lock_path: &Path) -> anyhow::Result<std::fs::File> {
+fn try_claim_lock(lock_path: &Path) -> std::io::Result<Option<std::fs::File>> {
     use std::os::windows::fs::OpenOptionsExt;
 
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::OpenOptions::new()
+    match std::fs::OpenOptions::new()
         .create(true)
         // 这个文件只是**锁的载体**(`share_mode(0)` 才是锁),里面从来不写内容,
         // 所以不截断:截断对"谁持有锁"没有任何影响,而说清楚比让 clippy 猜好。
@@ -151,13 +185,11 @@ pub(super) fn claim_socket(lock_path: &Path) -> anyhow::Result<std::fs::File> {
         // 独占:别人再打开这个文件会失败,这就是 Windows 上的 flock。
         .share_mode(0)
         .open(lock_path)
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "已经有一个守护进程在跑（它占着 {}；{e}）。两个守护进程会同时写\
-                 同一份配置，所以这里不去抢它的管道；要换掉它先跑 `kotori shutdown`。",
-                lock_path.display()
-            )
-        })
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.raw_os_error() == Some(32) => Ok(None), // ERROR_SHARING_VIOLATION
+        Err(error) => Err(error),
+    }
 }
 
 /// 打开守护进程的日志文件(追加),返回它的路径和句柄。
@@ -192,6 +224,7 @@ pub fn ensure_running(socket: &Path) -> anyhow::Result<()> {
 
     std::process::Command::new(std::env::current_exe()?)
         .arg("daemon")
+        .env("KOTORI_SOCKET", socket)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log.try_clone()?))
         .stderr(std::process::Stdio::from(log))
@@ -258,6 +291,7 @@ pub fn ensure_running(socket: &Path) -> anyhow::Result<()> {
 
     std::process::Command::new(std::env::current_exe()?)
         .arg("daemon")
+        .env("KOTORI_SOCKET", socket)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log.try_clone()?))
         .stderr(std::process::Stdio::from(log))

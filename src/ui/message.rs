@@ -71,6 +71,8 @@ pub enum PathTarget {
 pub enum Message {
     TabChanged(Tab),
     Refresh,
+    DaemonReconnect,
+    DaemonStartupFinished(Result<daemon_startup::StartupOutcome, String>),
     GamesLoaded(Result<Vec<UiGame>, String>),
     /// 那一颗「启动 / 停止」按钮(同一颗按钮两种时候):该启动还是该停,由 Rust 看
     /// 会话表决定(见 `App::run_action`)—— 文案与动作出自同一个判断。
@@ -143,6 +145,7 @@ pub enum Message {
     SavePathExcludeChanged(usize, String),
     AddSavePath,
     RemoveSavePath(usize),
+    RootSave(crate::ui::root_saves::RootSaveEvent),
     /// 改一下就自动存一次:这是防抖定时器到点。
     ///
     /// 带着世代号 —— 定时器醒来时它已经过期(用户还在改)就什么都不做,见
@@ -227,7 +230,6 @@ pub enum Message {
     PathPicked(PathTarget, Result<Option<std::path::PathBuf>, String>),
     /// 设置页的「后台服务」:手动把守护进程拉起来 / 停掉(以前只能敲命令行)。
     ServiceStart,
-    ServiceStarted(Result<String, String>),
     ServiceStop,
     ServiceStopped(Result<String, String>),
     StatusLoaded(Result<DaemonStatus, String>),
@@ -249,6 +251,10 @@ pub enum Message {
     /// 那颗总开关的回包（`Ok(())` = 后端已经跟上）。**它自己会保存**，所以`Ok` 时不动
     /// `settings_dirty`（用户手上别的编辑一个字都没动）。
     SyncToggleEnabledSaved(Result<(), String>),
+    BackgroundAutoSyncToggled(bool),
+    BackgroundAutoSyncSaved(Result<bool, String>),
+    BackgroundSyncRequested(Result<(), String>),
+    DetailSyncLoaded(String, Result<SyncGameRow, String>),
     SyncField(SyncField, String),
     /// 换引擎（`rclone` / `kopia`）。只改表单，随"保存设置"一起提交。
     SyncEngineSelected(String),

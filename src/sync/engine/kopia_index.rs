@@ -10,10 +10,12 @@
 use std::path::Path;
 
 use super::super::SyncError;
-use super::super::index::{CloudIndex, INDEX_FILE, INDEX_FORMAT, INDEX_MAIN, IndexBundle};
+use super::super::index::{CloudIndex, INDEX_FILE, INDEX_MAIN, IndexBundle};
+use super::super::scratch::ScratchDir;
 use super::kopia::{COMMAND_TIMEOUT, Kopia};
 use super::kopia_args as args;
 use super::kopia_index_args as index_args;
+use super::parse_index;
 
 impl Kopia {
     /// 把一条索引快照恢复出来读成索引。
@@ -22,31 +24,31 @@ impl Kopia {
         snapshot_id: &str,
         work_dir: &Path,
         slot: &str,
-    ) -> Result<Option<CloudIndex>, SyncError> {
-        // 每个槽位一个落脚点：`restore` 是往目标目录里铺文件，共用会互相踩。
-        let into = work_dir.join("index-restore").join(sanitize(slot));
-        let _ = std::fs::remove_dir_all(&into);
-        std::fs::create_dir_all(&into)
+        cache_dir: Option<&Path>,
+    ) -> Result<CloudIndex, SyncError> {
+        // 每次 restore 都有自己的目录；同槽位并发或非常规槽位名也不会撞上。
+        let scratch = ScratchDir::new(work_dir).map_err(SyncError::Command)?;
+        let into = scratch.path().join("index-restore");
+        std::fs::create_dir(&into)
             .map_err(|e| SyncError::Command(format!("无法创建 {}: {e}", into.display())))?;
-        self.run(
+        self.run_stdout(
             &args::restore_args(snapshot_id, &into.to_string_lossy()),
             COMMAND_TIMEOUT,
+            cache_dir,
         )
         .await?;
 
         let path = into.join(INDEX_FILE);
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| SyncError::Command(format!("索引快照里没有 {}: {e}", path.display())))?;
-        let index: CloudIndex = serde_json::from_str(&text)
-            .map_err(|e| SyncError::Command(format!("云端索引读不懂: {e}")))?;
-        // 格式不认识与"读不懂"同一条待遇：上层会把这份索引当没有（BUG-25）。
-        if !index.is_supported() {
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|e| SyncError::Command(format!("索引快照 {slot} 读不了 {INDEX_FILE}: {e}")))?;
+        if !metadata.is_file() {
             return Err(SyncError::Command(format!(
-                "云端索引的格式不认识: {}（这一版只认 {INDEX_FORMAT}）",
-                index.format
+                "索引快照 {slot} 中的 {INDEX_FILE} 不是普通文件"
             )));
         }
-        Ok(Some(index))
+        let bytes = std::fs::read(&path)
+            .map_err(|e| SyncError::Command(format!("索引快照 {slot} 读不了 {INDEX_FILE}: {e}")))?;
+        parse_index(&bytes, slot)
     }
 
     /// 读云端索引：合并快照 + **还没并进去**的那些增量。
@@ -54,17 +56,44 @@ impl Kopia {
     /// 一次 `snapshot list`（便宜）+ 每个需要的槽位一次 `restore`（贵，所以只读需要的）。
     pub(super) async fn read_index(&self, work_dir: &Path) -> Result<IndexBundle, SyncError> {
         self.ensure_connected().await?;
-        let listed = self
-            .run(&args::snapshot_list_all_args(), COMMAND_TIMEOUT)
-            .await?;
-        let slots = index_args::index_snapshots(&listed).map_err(SyncError::Command)?;
+        self.read_index_with_cache(work_dir, None).await
+    }
 
-        // ⚠ 读不懂的合并快照当"没有"处理，而不是硬报错：索引只是镜像（真相在身份卡），
-        // 它坏了必须还能靠「深度扫描云端」重写一份 —— 硬报错的话 `update_index` 一上来
-        // 就读它，连重建都做不了。
+    pub(super) async fn read_index_strict(
+        &self,
+        work_dir: &Path,
+    ) -> Result<IndexBundle, SyncError> {
+        // Kopia 会缓存仓库的索引列表。严格读用新缓存，避免把旧列表当作云端最新状态。
+        let scratch = self.fresh_read_cache(work_dir).await?;
+        let cache_dir = scratch.path().join("cache");
+        self.read_index_with_cache(scratch.path(), Some(&cache_dir))
+            .await
+    }
+
+    async fn read_index_with_cache(
+        &self,
+        work_dir: &Path,
+        fresh_cache: Option<&Path>,
+    ) -> Result<IndexBundle, SyncError> {
+        let strict = fresh_cache.is_some();
+        let mut list_args = args::snapshot_list_all_args();
+        if strict {
+            // 严格读取只需要快照本身；Kopia 计算保留原因时会忽略读取策略的失败。
+            list_args.push("--no-retention".to_string());
+        }
+        let listed = self
+            .run_stdout(&list_args, COMMAND_TIMEOUT, fresh_cache)
+            .await?;
+        let slots = index_args::index_snapshots(&listed, strict).map_err(SyncError::Command)?;
+
+        // 浏览和深扫容忍坏快照，给深扫保留重建入口；严格读取则将错误交给调用方。
         let main = match slots.iter().find(|(slot, _)| slot == INDEX_MAIN) {
-            Some((_, id)) => match self.index_from_snapshot(id, work_dir, INDEX_MAIN).await {
-                Ok(main) => main,
+            Some((_, id)) => match self
+                .index_from_snapshot(id, work_dir, INDEX_MAIN, fresh_cache)
+                .await
+            {
+                Ok(main) => Some(main),
+                Err(error) if strict => return Err(error),
                 Err(error) => {
                     tracing::warn!("云端索引读不懂，先当没有（深度扫描会重写一份）: {error}");
                     None
@@ -84,10 +113,12 @@ impl Kopia {
             {
                 continue;
             }
-            // 与 rclone 那条路同一句话：一条坏增量不拖垮整份索引（真相在身份卡）。
-            match self.index_from_snapshot(&id, work_dir, &slot).await {
-                Ok(Some(index)) => deltas.push((slot, index)),
-                Ok(None) => {}
+            match self
+                .index_from_snapshot(&id, work_dir, &slot, fresh_cache)
+                .await
+            {
+                Ok(index) => deltas.push((slot, index)),
+                Err(error) if strict => return Err(error),
                 Err(error) => tracing::warn!("索引增量 {slot} 读不了，先跳过: {error}"),
             }
         }
@@ -125,8 +156,12 @@ impl Kopia {
             .map_err(|e| SyncError::Command(format!("无法创建 {}: {e}", source.display())))?;
         let text = serde_json::to_string_pretty(index)
             .map_err(|e| SyncError::Command(format!("索引序列化失败: {e}")))?;
-        std::fs::write(source.join(INDEX_FILE), text)
-            .map_err(|e| SyncError::Command(format!("写不了索引: {e}")))?;
+        // 源路径固定以维持快照分组。先写到独立目录，再替换源文件，避免留下半份索引。
+        let scratch = ScratchDir::new(work_dir).map_err(SyncError::Command)?;
+        let local = scratch.path().join(INDEX_FILE);
+        std::fs::write(&local, text).map_err(|e| SyncError::Command(format!("写不了索引: {e}")))?;
+        std::fs::rename(&local, source.join(INDEX_FILE))
+            .map_err(|e| SyncError::Command(format!("更新不了索引源文件: {e}")))?;
 
         self.ensure_connected().await?;
         self.run(

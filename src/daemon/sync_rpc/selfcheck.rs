@@ -55,9 +55,7 @@ impl Daemon {
 
     /// 云端那份索引里"这一款"对应的是谁 —— **三条判据，指纹优先**。
     ///
-    /// ⚠ 读的是**本机缓存里那份索引**，不是所有身份卡 —— 用户 2026-09-24："其他所有查询
-    /// 都只查本地索引，最大化减少网络请求次数"。索引是身份卡的镜像，指纹这一栏本来就在
-    /// 里面；本地还没有缓存时那条读路径会下载一次（见 `Daemon::cloud_index_view`）。
+    /// 自动认领使用同一份严格索引结果，指纹直接从索引取。
     ///
     /// ⚠ **读不到 ≠ 没有**（用户 2026-09-28）：桶名填错、网络不通、桶里还没索引，这三种
     /// 一律包成 [`Found::Unavailable`]，让界面说得出原因，而不是跟着说"云端没有"。
@@ -68,7 +66,14 @@ impl Daemon {
     /// **但只有指纹能自动认领**：弱判据只让弹窗说一句"云端有一条像的"，绑不绑由用户点头
     /// （用户 09-21："宁可不动，也不猜"）。
     async fn survey_cloud(&self, game_id: &str, game: &GameConfig) -> Found {
-        let view = match self.cloud_index_view(false).await {
+        let settings = self.config.read().await.sync.clone();
+        let view = match self
+            .strict_index(
+                &settings,
+                crate::daemon::index_download::ReadMode::Automatic,
+            )
+            .await
+        {
             Ok(view) => view,
             Err(error) => {
                 tracing::warn!("{game_id}: 自检读不到云端索引，当作未配对: {error}");
@@ -77,17 +82,11 @@ impl Daemon {
         };
         // 桶里还没有这份索引（第一次用）：这一刻我们**不知道**云端有没有这一款 ——
         // 与"索引里有、但没有这一款"不是一回事。
-        let Some(index) = view.index else {
+        let Some(index) = view.index.as_ref() else {
             return Found::Unavailable(
                 "这个桶里还没有云端索引（还没有任何一台机器传过）".to_string(),
             );
         };
-        // 有缓存、但这次刷新失败：下面这份是**旧**的。命中照样算数（旧证据也是证据），
-        // 没命中就必须说清"手上这份是旧的" —— 否则用户会以为云端真的没有。
-        let stale = view
-            .refresh_error
-            .map(|error| format!("这次没能刷新云端索引（{error}），手上是本机缓存的旧索引"));
-
         // 本机**别的**档案已经认领的那些身份：指过去只会让用户撞墙（一个身份只配一款）。
         let claimed_by_others: std::collections::HashSet<String> = {
             let config = self.config.read().await;
@@ -148,10 +147,7 @@ impl Daemon {
         );
 
         if candidates.is_empty() {
-            return match stale {
-                Some(reason) => Found::Unavailable(reason),
-                None => Found::None,
-            };
+            return Found::None;
         }
         Found::Many(
             candidates

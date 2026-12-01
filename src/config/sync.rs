@@ -56,6 +56,9 @@ impl SyncEngine {
 pub struct SyncConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// 打开 GUI 后自动遍历参与同步的游戏。仍须启用云同步总开关。
+    #[serde(default = "default_background_auto_sync")]
+    pub background_auto_sync: bool,
     /// 用哪个引擎。缺这个键时 serde 会用 [`SyncEngine`] 的默认值(kopia,备份特色)。
     #[serde(default)]
     pub engine: SyncEngine,
@@ -99,10 +102,15 @@ fn default_sync_prefix() -> String {
     "kotori".to_string()
 }
 
+fn default_background_auto_sync() -> bool {
+    true
+}
+
 impl Default for SyncConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            background_auto_sync: default_background_auto_sync(),
             engine: SyncEngine::default(),
             endpoint: String::new(),
             bucket: String::new(),
@@ -117,6 +125,16 @@ impl Default for SyncConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_sync_defaults_on_and_preserves_an_explicit_off() {
+        assert!(SyncConfig::default().background_auto_sync);
+        let old: SyncConfig = toml::from_str("enabled = true\n").unwrap();
+        assert!(old.background_auto_sync);
+        let off: SyncConfig = toml::from_str("background_auto_sync = false\n").unwrap();
+        let back: SyncConfig = toml::from_str(&toml::to_string(&off).unwrap()).unwrap();
+        assert!(!back.background_auto_sync);
+    }
 
     #[test]
     fn a_sync_config_that_still_carries_encryption_still_loads() {

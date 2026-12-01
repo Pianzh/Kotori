@@ -24,7 +24,7 @@ fn game(cloud_id: &str, key: &str, name: &str, machine: MachineIdentity) -> Inde
 #[test]
 fn a_delta_is_a_whole_index_without_any_merge_history() {
     let delta = CloudIndex::delta(vec![game("c1", "one", "一", machine("a", &["f1"], &[]))]);
-    assert_eq!(delta.format, INDEX_FORMAT);
+    assert_eq!(delta.format, DIRECTORY_INDEX_FORMAT);
     assert!(delta.merged.is_empty(), "增量自己没并过谁");
     assert_eq!(delta.len(), 1);
 }
@@ -282,7 +282,7 @@ fn an_unknown_format_version_is_not_guessed_at() {
     let text = serde_json::to_string(&CloudIndex::new()).unwrap();
     assert_eq!(
         serde_json::from_str::<CloudIndex>(&text).unwrap().format,
-        INDEX_FORMAT
+        DIRECTORY_INDEX_FORMAT
     );
     // 未来版本：读得进来但格式号不认识 —— 上层据此当"读不懂"，不当"能用"。
     let future = r#"{"format":99,"updated":"2026-09-23T10:00:00Z","games":[]}"#;
@@ -298,11 +298,44 @@ fn an_unknown_format_version_is_not_guessed_at() {
     assert!(serde_json::from_str::<CloudIndex>(r#"{"format":1}"#).is_err());
 }
 
+#[test]
+fn whitelist_scope_is_versioned_and_survives_a_summary_refresh() {
+    use crate::config::RootSaveRule;
+
+    let mut entry = IndexGame::from_identity("one", GameIdentity::new("id-one", "One"));
+    entry.set_summary(1, Some("version-1".into()), 40);
+    entry.set_digest(Some("digest".into()));
+    entry.save_paths = Some(
+        RootScope::new(&[RootSaveRule::File {
+            path: "one.sav".into(),
+        }])
+        .unwrap(),
+    );
+    let mut index = CloudIndex::delta(vec![entry.clone()]);
+    let json = serde_json::to_value(&index).unwrap();
+    assert_eq!(json["format"], 3);
+    assert_eq!(
+        json["games"][0]["save_paths"],
+        serde_json::json!([
+            { "kind": "root_whitelist", "path": ".", "rules": [{ "kind": "file", "path": "one.sav" }] }
+        ])
+    );
+    assert_eq!(serde_json::from_value::<CloudIndex>(json).unwrap(), index);
+
+    let mut rescan = IndexGame::from_identity("one", entry.identity.clone());
+    rescan.set_summary(1, entry.latest.clone(), 40);
+    rescan.updated = format!("{}Z", entry.updated);
+    index.merge(rescan);
+    assert_eq!(index.games[0].save_paths, entry.save_paths);
+    index.games[0].set_summary(2, Some("version-2".into()), 42);
+    assert_eq!(index.games[0].save_paths, None);
+}
+
 /// 索引格式到 2 了（多了 `latest_digest`，PLATFORMS.md §6.1(d)）：老索引**读得进来**
 /// （那一条的内容值是 `None` = "还不知道"），新写出来的总是 2。
 #[test]
 fn an_index_without_a_latest_digest_still_reads_as_unknown() {
-    assert_eq!(INDEX_FORMAT, 2, "索引格式到 2 了（多了 latest_digest）");
+    assert_eq!(INDEX_FORMAT, 3);
 
     // ⚠ `identity.format` 是**没有 `#[serde(default)]`** 的必填字段（它是身份卡自己的
     //    格式号，缺了就说明这张卡根本读不懂）—— 造老索引的 JSON 时别漏掉它。

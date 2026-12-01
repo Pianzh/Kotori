@@ -73,13 +73,12 @@ pub(super) fn push_detail(ui: &mut Ui) {
         push_eq(w.get_detail(), game_detail(game), |v| w.set_detail(v));
     }
 
-    // 这个游戏的云存档状况:`sync.status` 里按 id 找那一行。
+    // 只使用这一款的守护进程状态。
     let sync = app.selected_sync_game();
     push_str(w.get_detail_sync_line(), &sync_line(app, sync), |v| {
         w.set_detail_sync_line(v)
     });
-    let can_act = app.sync_status.is_some()
-        && sync.is_some_and(|row| row.locations > 0 && row.problem.is_none());
+    let can_act = sync.is_some_and(|row| row.locations > 0 && row.problem.is_none());
     let pending = app
         .sync_restore_pending
         .as_ref()
@@ -155,6 +154,7 @@ pub(super) fn push_detail(ui: &mut Ui) {
     });
 
     push_saves(ui);
+    crate::ui::root_saves::render(ui);
 }
 /// 把「浏览…」选中的值推回页面(推完就丢掉:它只属于那一次点击)。
 fn push_picked_path(ui: &mut Ui) {
@@ -256,6 +256,11 @@ impl App {
     /// `sync.status` 里属于当前这个游戏的那一行。
     pub(in crate::ui) fn selected_sync_game(&self) -> Option<&SyncGameRow> {
         let id = self.selected.as_deref()?;
+        if let Some(Ok(row)) = &self.detail_sync_row
+            && row.id == id
+        {
+            return Some(row);
+        }
         self.sync_status
             .as_ref()?
             .games
@@ -267,10 +272,22 @@ impl App {
 ///
 /// 措辞放在 Rust 里(而不是 .slint 里的三元表达式):它可以被测,而页面只管显示。
 fn sync_line(app: &App, row: Option<&SyncGameRow>) -> String {
-    if app.sync_status.is_none() {
+    if row.is_none()
+        && let Some(Err(error)) = &app.detail_sync_row
+    {
+        return format!("读取同步状态失败：{error}");
+    }
+    if row.is_none() && app.sync_status.is_none() {
         return "读取中…".to_string();
     }
-    sync_line_for(row)
+    let line = sync_line_for(row);
+    let background_issue = app.background_sync_status.issues.iter().find(|issue| {
+        app.selected.as_deref() == Some(issue.id.as_str()) && !issue.detail.is_empty()
+    });
+    match background_issue {
+        Some(issue) => format!("自动后台同步：{}\n{line}", issue.detail),
+        None => line,
+    }
 }
 /// 上面那行的**纯**那一半：只按这一行说话，不看"状态读到没有"。拆出来是为了能直接测
 /// 那几句文案 —— 尤其是"退出后不会自动上传"那一种（用户 2026-09-28 在 Windows 上报的）。
@@ -341,7 +358,11 @@ fn push_saves(ui: &mut Ui) {
 }
 /// 一份存档位置列表 → 视图结构。
 fn save_items(entries: &[SavePathDraft]) -> Vec<SaveItem> {
-    entries.iter().map(save_item).collect()
+    entries
+        .iter()
+        .filter(|entry| entry.kind != "root_whitelist")
+        .map(save_item)
+        .collect()
 }
 fn save_item(entry: &SavePathDraft) -> SaveItem {
     SaveItem {

@@ -12,31 +12,10 @@ mod sync;
 
 pub(super) use sync::*;
 
-/// Load the library, booting the daemon first if it is not running. Used for
-/// both the initial load and automatic reconnect.
-pub(super) async fn connect_and_load() -> Result<Vec<UiGame>, String> {
-    let socket = crate::config::socket_path();
-    match load_games_from(&socket).await {
-        Ok(games) => Ok(games),
-        Err(first) => {
-            let boot = socket.clone();
-            let booted = tokio::task::spawn_blocking(move || crate::daemon::ensure_running(&boot))
-                .await
-                .unwrap_or_else(|e| Err(anyhow::anyhow!("启动守护进程的任务失败: {e}")));
-            match booted {
-                Ok(()) => load_games_from(&socket).await,
-                Err(_) => Err(first),
-            }
-        }
-    }
-}
-
 /// Look at the library **without** starting anything.
 ///
 /// This is what the periodic refresh uses once the user has stopped the service
-/// by hand: a 刷新 must not quietly undo the thing they just asked for. (An
-/// explicit action that needs the daemon — adding a game, saving a profile —
-/// still boots it; that is the user asking, not the UI deciding.)
+/// by hand: a 刷新 must not quietly undo the thing they just asked for.
 pub(super) async fn load_without_booting() -> Result<Vec<UiGame>, String> {
     load_games_from(&crate::config::socket_path()).await
 }
@@ -119,27 +98,6 @@ pub(super) async fn load_environment() -> Result<Environment, String> {
     Ok(parse_environment(&value))
 }
 
-/// 设置页的「启动服务」:把守护进程拉起来。`ensure_running` 是阻塞的(它会等
-/// socket 就绪),所以丢进 blocking 线程池,别把界面卡住。
-pub(super) async fn start_daemon() -> Result<String, String> {
-    let socket = crate::config::socket_path();
-    tokio::task::spawn_blocking(move || crate::daemon::ensure_running(&socket))
-        .await
-        .map_err(|e| format!("启动守护进程的任务失败: {e}"))?
-        .map_err(|e| e.to_string())?;
-    Ok("后台服务已启动".to_string())
-}
-
-/// 设置页的「停止服务」。
-///
-/// 走 `daemon.shutdown` 而不是发信号:这一条**故意不碰正在跑的游戏**(ADR-002 的
-/// 两个出口是分开的 —— 只有系统发的 SIGTERM 才会把游戏一并收尾)。所以玩家自己
-/// 点这个按钮时,那一局照常玩到退出。
-pub(super) async fn stop_daemon() -> Result<String, String> {
-    crate::rpc::call(&crate::config::socket_path(), "daemon.shutdown", None).await?;
-    Ok("后台服务已停止".to_string())
-}
-
 /// `daemon.status` 的一次回包:谁在跑,以及**配置现在放在哪**。
 ///
 /// 两件事同一次往返:设置页那一组"配置放在哪 / 切一下"要的就是这条 RPC 里的
@@ -148,10 +106,15 @@ pub(super) async fn stop_daemon() -> Result<String, String> {
 pub(crate) struct DaemonStatus {
     pub(crate) sessions: std::collections::BTreeMap<String, SessionInfo>,
     pub(crate) config: ConfigSource,
+    pub(super) requested_at: Option<std::time::Instant>,
+    pub(super) background_auto_sync: Option<bool>,
+    pub(super) background_sync: BackgroundSyncStatus,
+    pub(super) protocol_revision: Option<u64>,
 }
 
 /// Live sessions and the config location, keyed by game id.
 pub(super) async fn load_status(socket: &Path) -> Result<DaemonStatus, String> {
+    let requested_at = std::time::Instant::now();
     let value = crate::rpc::call(socket, "daemon.status", None).await?;
     let mut running = std::collections::BTreeMap::new();
 
@@ -195,6 +158,11 @@ pub(super) async fn load_status(socket: &Path) -> Result<DaemonStatus, String> {
     Ok(DaemonStatus {
         sessions: running,
         config,
+        requested_at: Some(requested_at),
+        background_auto_sync: value["background_auto_sync"].as_bool(),
+        background_sync: serde_json::from_value(value["background_sync"].clone())
+            .unwrap_or_default(),
+        protocol_revision: value["protocol_revision"].as_u64(),
     })
 }
 
@@ -300,15 +268,25 @@ fn path_params(draft: &Draft, params: &mut Vec<(&'static str, Value)>) -> Result
 ///
 /// `scope` 决定写哪一组（见 [`SaveScope`]）：`Paths` 与 `Saves` 只在用户按了那个
 /// 按钮时才会走到这里，`Auto` 是防抖之后自动来的那一族。
-pub(super) async fn save_profile(draft: Draft, scope: SaveScope) -> Result<(), String> {
+pub(super) async fn save_profile(
+    socket: &Path,
+    draft: Draft,
+    scope: SaveScope,
+) -> Result<(), String> {
     let mut params = vec![("id", Value::String(draft.game_id.clone()))];
+    let mut needs_root_support = false;
 
     if scope == SaveScope::Paths {
         path_params(&draft, &mut params)?;
     }
 
     if scope == SaveScope::Saves && draft.save_paths_changed() {
+        needs_root_support = super::root_saves::root_entry(&draft.save_paths).is_some();
         params.push(("save_paths", save_paths_to_json(&draft.save_paths)));
+        if let Some(root) = crate::ui::root_saves::root_entry(&draft.save_paths_original) {
+            needs_root_support = true;
+            params.push(("expected_root_rules", serde_json::json!(root.rules)));
+        }
     }
 
     if scope == SaveScope::Auto {
@@ -346,12 +324,12 @@ pub(super) async fn save_profile(draft: Draft, scope: SaveScope) -> Result<(), S
         }
     }
 
-    crate::rpc::call(
-        &crate::config::socket_path(),
-        "game.update",
-        Some(crate::rpc::params(params)),
-    )
-    .await?;
+    let params = crate::rpc::params(params);
+    if needs_root_support {
+        daemon_startup::root_save_call(socket, "game.update", params).await?;
+    } else {
+        crate::rpc::call(socket, "game.update", Some(params)).await?;
+    }
     Ok(())
 }
 

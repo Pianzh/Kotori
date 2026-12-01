@@ -41,6 +41,8 @@ mod kopia_parse;
 mod rclone;
 mod rclone_index;
 #[cfg(test)]
+mod strict_index_tests;
+#[cfg(test)]
 mod tests;
 
 pub use kopia_args::repo_prefix;
@@ -95,6 +97,13 @@ impl Backend {
         }
     }
 
+    pub(super) async fn prepare_upload(&self) -> Result<(), SyncError> {
+        match &self.inner {
+            Inner::Rclone(_) => Ok(()),
+            Inner::Kopia(engine) => engine.ensure_connected().await,
+        }
+    }
+
     /// 云端有哪些版本，最旧在前。
     pub async fn versions(&self, game_id: &str) -> Result<Vec<String>, SyncError> {
         match &self.inner {
@@ -111,6 +120,17 @@ impl Backend {
         match &self.inner {
             Inner::Rclone(engine) => engine.version_infos(game_id).await,
             Inner::Kopia(engine) => engine.version_infos(game_id).await,
+        }
+    }
+
+    pub(super) async fn version_infos_strict(
+        &self,
+        cloud_key: &str,
+        work_dir: &Path,
+    ) -> Result<Vec<crate::sync::VersionInfo>, SyncError> {
+        match &self.inner {
+            Inner::Rclone(engine) => engine.version_infos(cloud_key).await,
+            Inner::Kopia(engine) => engine.version_infos_strict(cloud_key, work_dir).await,
         }
     }
 
@@ -131,7 +151,7 @@ impl Backend {
         Ok(self.versions(game_id).await?.pop())
     }
 
-    /// 把本机这一版送上去，返回"装了什么、谁不在"。
+    /// 把本机的完整版本送上去，返回包的内容与摘要。缺少任一存档目录时不发送。
     ///
     /// 工件摆在 `work_dir` 里（调用方给一个刚建好的临时目录），由引擎决定形态。
     pub async fn send(
@@ -222,6 +242,16 @@ impl Backend {
         }
     }
 
+    pub(super) async fn read_index_strict(
+        &self,
+        work_dir: &Path,
+    ) -> Result<IndexBundle, SyncError> {
+        match &self.inner {
+            Inner::Rclone(engine) => engine.read_index_strict(work_dir).await,
+            Inner::Kopia(engine) => engine.read_index_strict(work_dir).await,
+        }
+    }
+
     /// 写一条索引增量（**必须先写它**：对象名唯一，谁也覆盖不了谁）。
     pub async fn write_index_delta(
         &self,
@@ -282,6 +312,20 @@ impl Backend {
             Inner::Kopia(engine) => engine.remove_identity(cloud_id).await,
         }
     }
+}
+
+fn parse_index(bytes: &[u8], name: &str) -> Result<CloudIndex, SyncError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| SyncError::Command(format!("云端索引 {name} 读不懂: {e}")))?;
+    let index: CloudIndex = serde_json::from_str(text)
+        .map_err(|e| SyncError::Command(format!("云端索引 {name} 读不懂: {e}")))?;
+    if !index.is_supported() {
+        return Err(SyncError::Command(format!(
+            "云端索引 {name} 的格式不认识: {}",
+            index.format
+        )));
+    }
+    Ok(index)
 }
 
 #[cfg(test)]

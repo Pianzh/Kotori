@@ -9,11 +9,9 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use super::{
-    Entry, FORMAT, MANIFEST, Manifest, Merge, mtime_ms, safe_key, safe_rel, set_mtime,
-    to_local_path,
-};
+use super::{Entry, FORMAT, MANIFEST, Manifest, Merge, mtime_ms, safe_key, safe_rel, set_mtime};
 use crate::sync::SaveTarget;
+use crate::sync::remote_paths::ROOT_SAVE_KEY;
 
 /// 一个包打算怎么落到本机。
 #[derive(Debug, Clone)]
@@ -57,6 +55,33 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
             manifest.format
         ));
     }
+    if (manifest.format == FORMAT) != manifest.save_paths.is_some() {
+        return Err("存档包格式与根目录白名单声明不一致".into());
+    }
+    if let Some(scope) = &manifest.save_paths {
+        if !manifest.digest.as_deref().is_some_and(|digest| {
+            digest.len() == super::DIGEST_HEX_LEN
+                && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) {
+            return Err("根目录白名单存档包缺少有效的内容校验值".into());
+        }
+        let locations = manifest.locations();
+        if locations.len() != 1 || !locations.contains(ROOT_SAVE_KEY) || manifest.entries.is_empty()
+        {
+            return Err("根目录白名单存档包缺少有效的存档位置或文件".into());
+        }
+        for entry in &manifest.entries {
+            if entry.key != ROOT_SAVE_KEY
+                || !crate::config::valid_root_file_path(&entry.path)
+                || !scope
+                    .rules()
+                    .iter()
+                    .any(|rule| rule.matches_file(&entry.path))
+            {
+                return Err(format!("包内文件超出了声明的白名单范围：{}", entry.name()));
+            }
+        }
+    }
     Ok(manifest)
 }
 
@@ -65,7 +90,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
 /// 与 [`read_manifest`] 是同一件事的两个入口：zip 把清单塞在包根，目录形态就
 /// 把 `kotori-manifest.json` 摆在目录根，内容一模一样。
 pub fn read_dir_manifest(dir: &Path) -> Result<Manifest, String> {
-    let path = dir.join(MANIFEST);
+    let path = super::unpacked_file_path(dir, MANIFEST)?;
     let raw = std::fs::read_to_string(&path)
         .map_err(|_| format!("{} 里没有 {MANIFEST}，不是 kotori 打的版本", dir.display()))?;
     parse_manifest(&raw)
@@ -148,18 +173,18 @@ pub(super) fn extract_with(
         // 包内路径由我们自己生成，所以只接受自己那套写法：`enclosed_name` 挡
         // `..` 与绝对路径，反斜杠在这里挡（Windows 风格的包体在 Linux 上会被
         // 当成一个合法文件名，静默写出一堆怪文件）。
-        let Some(relative) = item.enclosed_name() else {
-            return Err(format!("包内路径不安全，拒绝解包: {name}"));
-        };
-        if name.contains('\\') {
+        if item.is_symlink() || !safe_rel(&name) {
             return Err(format!("包内路径不安全，拒绝解包: {name}"));
         }
-        let destination = into.join(&relative);
+        let destination = into.join(&name);
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("无法创建 {}: {e}", parent.display()))?;
         }
-        let mut out = File::create(&destination)
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&destination)
             .map_err(|e| format!("无法写入 {}: {e}", destination.display()))?;
         // 按**实际写出的字节**记账，不看条目自己声明的尺寸：包是远端来的，
         // 声明值可以是假的。
@@ -195,9 +220,14 @@ pub fn plan(
     targets: &[SaveTarget],
     merge: Merge,
 ) -> Result<MergePlan, String> {
+    if manifest.save_paths.is_some() && !targets.iter().any(|target| target.root_rules.is_some()) {
+        return Err("云版本使用根目录白名单，请先登记本机允许恢复的范围".into());
+    }
     let mut take = Vec::new();
     let mut kept = Vec::new();
 
+    let mut seen = std::collections::BTreeSet::new();
+    let mut selected = std::collections::BTreeSet::new();
     for entry in &manifest.entries {
         if !safe_rel(&entry.path) || !safe_key(&entry.key) {
             return Err(format!("包内路径不安全，拒绝使用: {}", entry.name()));
@@ -207,11 +237,28 @@ pub fn plan(
         let Some(target) = targets.iter().find(|target| target.key == entry.key) else {
             continue;
         };
-        let local = target.local.join(to_local_path(&entry.path));
+        if !seen.insert((&entry.key, &entry.path)) {
+            return Err(format!("包内存在重复的文件：{}", entry.name()));
+        }
+        let Some(local) = target.restore_destination(&entry.path)? else {
+            continue;
+        };
+        if target.root_rules.is_some() {
+            selected.insert((entry.key.as_str(), entry.path.as_str()));
+        }
         if should_take(entry, &local, merge) {
             take.push(entry.clone());
         } else {
             kept.push(entry.clone());
+        }
+    }
+    for &(key, path) in &selected {
+        let mut parent = path;
+        while let Some((prefix, _)) = parent.rsplit_once('/') {
+            if selected.contains(&(key, prefix)) {
+                return Err(format!("包内文件和目录冲突：{key}/{path}"));
+            }
+            parent = prefix;
         }
     }
 
@@ -230,6 +277,15 @@ fn extras(manifest: &Manifest, targets: &[SaveTarget]) -> Result<Vec<String>, St
         manifest.entries.iter().map(|entry| entry.name()).collect();
     let mut extras = Vec::new();
     for target in targets {
+        if let Some(rules) = &target.root_rules {
+            for relative in crate::sync::root_whitelist::collect(&target.local, rules)?.files {
+                let name = format!("{}/{relative}", target.key);
+                if !known.contains(&name) {
+                    extras.push(name);
+                }
+            }
+            continue;
+        }
         if !target.local.is_dir() {
             continue;
         }

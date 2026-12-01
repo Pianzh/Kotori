@@ -44,6 +44,7 @@ use super::super::SyncError;
 use super::super::archive::{self, Manifest, PackReport};
 use super::super::cloud::{CloudGame, PackIdentity};
 use super::super::save_targets::SaveTarget;
+use super::super::scratch::ScratchDir;
 use super::kopia_args as args;
 use super::kopia_parse as parse;
 
@@ -212,6 +213,16 @@ impl Kopia {
         argv: &[String],
         timeout: Duration,
     ) -> Result<String, SyncError> {
+        let stdout = self.run_stdout(argv, timeout, None).await?;
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    }
+
+    pub(super) async fn run_stdout(
+        &self,
+        argv: &[String],
+        timeout: Duration,
+        cache_dir: Option<&Path>,
+    ) -> Result<Vec<u8>, SyncError> {
         self.prepare_dirs()?;
         let env = self.env()?;
         let mut command = tokio::process::Command::new(&self.binary);
@@ -225,6 +236,9 @@ impl Kopia {
             // 同步是后台动作,但它起的是个控制台程序 —— 没有这一下,每同步一次
             // 用户桌面上就闪一个黑框(见 `util::exec`)。
             .quiet();
+        if let Some(cache_dir) = cache_dir {
+            command.env("KOPIA_CACHE_DIRECTORY", cache_dir);
+        }
 
         let child = command
             .spawn()
@@ -256,11 +270,27 @@ impl Kopia {
             )));
         }
 
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        Ok(output.stdout)
     }
 
     /// 需要"已经连上仓库"的每一步都先过这里。
     pub(super) async fn ensure_connected(&self) -> Result<(), SyncError> {
+        self.connect(true).await
+    }
+
+    pub(super) async fn connect_existing(&self) -> Result<(), SyncError> {
+        self.connect(false).await
+    }
+
+    pub(super) async fn fresh_read_cache(&self, work_dir: &Path) -> Result<ScratchDir, SyncError> {
+        self.connect_existing().await?;
+        // Kopia 只接受绝对路径作为 KOPIA_CACHE_DIRECTORY 的覆盖值。
+        let root = std::path::absolute(work_dir)
+            .map_err(|e| SyncError::Command(format!("无法解析 kopia 临时缓存目录: {e}")))?;
+        ScratchDir::new(&root).map_err(SyncError::Command)
+    }
+
+    async fn connect(&self, create_if_needed: bool) -> Result<(), SyncError> {
         if self.connected_to_current_target() {
             return Ok(());
         }
@@ -297,6 +327,7 @@ impl Kopia {
                 self.remember_target(&target)?;
                 return Ok(());
             }
+            Err(error) if !create_if_needed => return Err(error),
             Err(error) => error,
         };
         // 桶里还没有仓库：建一个。
@@ -395,6 +426,22 @@ impl Kopia {
         parse::parse_version_infos(&listed).map_err(SyncError::Command)
     }
 
+    pub(super) async fn version_infos_strict(
+        &self,
+        game_id: &str,
+        work_dir: &Path,
+    ) -> Result<Vec<crate::sync::VersionInfo>, SyncError> {
+        let scratch = self.fresh_read_cache(work_dir).await?;
+        let mut argv = args::snapshot_list_args(game_id);
+        argv.push("--no-retention".to_string());
+        let listed = self
+            .run_stdout(&argv, COMMAND_TIMEOUT, Some(&scratch.path().join("cache")))
+            .await?;
+        let text = std::str::from_utf8(&listed)
+            .map_err(|e| SyncError::Command(format!("读不懂 kopia 的快照列表: {e}")))?;
+        parse::parse_version_infos(text).map_err(SyncError::Command)
+    }
+
     /// 云端有哪几款游戏：把仓库里所有我们自己的快照按 `game:` 标签归堆。
     ///
     /// 仓库是不透明的一大块，没有"每款游戏一个目录"可以列，所以这是唯一的问法。
@@ -423,10 +470,9 @@ impl Kopia {
         let report = archive::materialize(&payload, targets, chrono::Utc::now(), identity)
             .map_err(|e| SyncError::Command(format!("打包失败: {e}")))?;
 
-        // 与 rclone 那条路同一条判据：本机一个存档目录都没有就别往上送。
-        if report.locations.is_empty() {
-            return Ok(report);
-        }
+        report
+            .require_complete(targets)
+            .map_err(SyncError::Command)?;
 
         self.ensure_connected().await?;
         self.run(

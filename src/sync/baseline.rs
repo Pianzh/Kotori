@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::sync::fingerprint::hash_bytes;
+use crate::sync::root_scope::RootScope;
 
 /// 基线文件的格式版本。**不认识就当读不懂**（`None`），绝不按当前字段猜。
 pub const BASELINE_FORMAT: u32 = 1;
@@ -49,6 +50,8 @@ pub struct Baseline {
     pub digest: String,
     /// 写基线那一刻本机的 `mtime_ms`（§6.1(b)）。只用来省一次读盘与横幅措辞。
     pub mtime_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_paths: Option<RootScope>,
 }
 
 impl Baseline {
@@ -59,7 +62,13 @@ impl Baseline {
             stamp: stamp.into(),
             digest: digest.into(),
             mtime_ms,
+            save_paths: None,
         }
+    }
+
+    pub fn with_scope(mut self, scope: Option<RootScope>) -> Self {
+        self.save_paths = scope;
+        self
     }
 }
 

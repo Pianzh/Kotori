@@ -12,6 +12,7 @@ use super::*;
 pub(in crate::ui) const ERROR_VISIBLE: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub struct App {
+    pub(super) root_save_request: u64,
     pub(super) tab: Tab,
     pub(super) games: Vec<UiGame>,
     /// 「云端存档」那一块（云端有哪几款、每款几版、点开的那一款有哪几版）。
@@ -108,6 +109,9 @@ pub struct App {
     /// 服务那一行小字，**带语义**（B13）—— 好坏由写入点说了算，见 [`FormMsg`]。
     pub(super) service_msg: Option<FormMsg>,
     pub(super) daemon_paused: bool,
+    pub(super) daemon_stopped_at: Option<std::time::Instant>,
+    pub(super) daemon_startup: daemon_startup::StartupState,
+    pub(super) startup_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 「浏览…」:这台机器上有没有可用的系统对话框。`None` = 还没探完(按钮先灰着,
     /// 探完立刻放行 —— 探测是一次 D-Bus 调用,开机那一瞬间就回来了)。
     ///
@@ -142,6 +146,13 @@ pub struct App {
     /// Settings tab: cloud sync.
     pub(super) sync_status: Option<SyncStatus>,
     pub(super) sync_form: SyncForm,
+    pub(super) background_start_sent: bool,
+    pub(super) background_auto_sync: Option<bool>,
+    pub(super) background_setting_pending: bool,
+    pub(super) background_setting_observed_at: Option<std::time::Instant>,
+    pub(super) background_setting_error: Option<String>,
+    pub(super) background_sync_status: BackgroundSyncStatus,
+    pub(super) detail_sync_row: Option<Result<SyncGameRow, String>>,
     /// Restore waiting for a second click: `(game id, snapshot, 本机偏离基线了吗)`。
     ///
     /// 第三个字段是 §6.7 第 1 条那条前置提示：偏了的话，确认那句话要说清"本机有未同步的
@@ -191,6 +202,7 @@ impl App {
                 launching: None,
                 selected: None,
                 draft: None,
+                root_save_request: 0,
                 saving: false,
                 saved_msg: None,
                 saved_ok: true,
@@ -219,6 +231,9 @@ impl App {
                 service_busy: false,
                 service_msg: None,
                 daemon_paused: false,
+                daemon_stopped_at: None,
+                daemon_startup: daemon_startup::StartupState::Pending,
+                startup_paused: Default::default(),
                 picker: None,
                 picking: false,
                 picked_path: None,
@@ -233,6 +248,13 @@ impl App {
                 running: std::collections::BTreeMap::new(),
                 sync_status: None,
                 sync_form: SyncForm::default(),
+                background_start_sent: false,
+                background_auto_sync: None,
+                background_setting_pending: false,
+                background_setting_observed_at: None,
+                background_setting_error: None,
+                background_sync_status: BackgroundSyncStatus::default(),
+                detail_sync_row: None,
                 sync_restore_pending: None,
                 sync_banner: SyncBanner::default(),
                 sync_conflict: None,
@@ -241,14 +263,7 @@ impl App {
                 debug_panel: None,
             },
             Task::batch([
-                Task::perform(async { connect_and_load().await }, Message::GamesLoaded),
-                Task::perform(
-                    async { load_wine_status().await },
-                    Message::WineStatusLoaded,
-                ),
-                Task::perform(async { load_sync_status().await }, |result| {
-                    Message::SyncStatusLoaded(Box::new(result))
-                }),
+                Task::perform(async {}, |_| Message::Refresh),
                 // 「浏览…」能不能用,开机就问一次(没有对话框的桌面上按钮要灰着并说明)。
                 Task::perform(
                     async { crate::picker::probe().await },
@@ -352,8 +367,9 @@ impl App {
         let generation = self.autosave_generation;
         let SaveAttempt { draft, scope } = attempt.clone();
         self.save_in_flight = Some(attempt);
+        let socket = self.daemon_socket.clone();
         Task::perform(
-            async move { save_profile(draft, scope).await },
+            async move { save_profile(&socket, draft, scope).await },
             move |result| Message::ProfileSaved(generation, result),
         )
     }

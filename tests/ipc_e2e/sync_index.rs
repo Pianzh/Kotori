@@ -355,10 +355,10 @@ fn changing_the_sync_target_refreshes_but_retention_does_not() {
         "{target}"
     );
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(Duration::from_secs(70), || {
             rclone_calls(&machine).len() > before
         }),
-        "改目标后应后台刷新索引: {:?}",
+        "改目标后应等全局下载窗口结束再后台刷新索引: {:?}",
         rclone_calls(&machine)
     );
 }

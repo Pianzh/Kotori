@@ -7,10 +7,13 @@
 //! Windows 是命名管道。这里只认"一个能连上的端点" —— 那个 `socket_path` 在
 //! Windows 上装的是管道名。
 
-use std::path::Path;
+use std::{io, path::Path};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+// 与软件版本号独立。新增 GUI 依赖的 IPC 能力时递增；更高修订应兼容旧 GUI。
+pub(crate) const PROTOCOL_REVISION: u64 = 1;
 
 /// 客户端这一侧的连接。
 #[cfg(unix)]
@@ -20,10 +23,8 @@ type IpcStream = tokio::net::windows::named_pipe::NamedPipeClient;
 
 /// 连上守护进程的本机端点。
 #[cfg(unix)]
-async fn connect(socket_path: &Path) -> Result<IpcStream, String> {
-    IpcStream::connect(socket_path)
-        .await
-        .map_err(|e| format!("无法连接守护进程（是否已启动？）: {e}"))
+async fn connect(socket_path: &Path) -> io::Result<IpcStream> {
+    IpcStream::connect(socket_path).await
 }
 
 /// Windows 上没有 `UnixStream`。`ClientOptions::open` 是同步的,但连一条本机管道是
@@ -32,7 +33,7 @@ async fn connect(socket_path: &Path) -> Result<IpcStream, String> {
 /// 这里要重试的**只有** `ERROR_PIPE_BUSY`(231)。别的错误(最常见的是"系统找不到
 /// 指定的文件",也就是守护进程根本没跑)必须立刻返回 —— 否则该报错的地方会先白等。
 #[cfg(windows)]
-async fn connect(socket_path: &Path) -> Result<IpcStream, String> {
+async fn connect(socket_path: &Path) -> io::Result<IpcStream> {
     use tokio::net::windows::named_pipe::ClientOptions;
 
     /// 所有管道实例都在忙。
@@ -51,14 +52,11 @@ async fn connect(socket_path: &Path) -> Result<IpcStream, String> {
                 let backoff = if attempt < 4 { 2 } else { 15 };
                 tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
             }
-            Err(e) => return Err(format!("无法连接守护进程（是否已启动？）: {e}")),
+            Err(e) => return Err(e),
         }
     }
 
-    Err(format!(
-        "无法连接守护进程（管道的实例一直占着）: {}",
-        busy.map(|e| e.to_string()).unwrap_or_default()
-    ))
+    Err(busy.expect("管道重试只发生在实例忙时"))
 }
 
 /// 端点那头有没有守护进程 —— 只探连接,不发请求。
@@ -78,45 +76,77 @@ pub async fn call(
     method: &str,
     params: Option<serde_json::Map<String, Value>>,
 ) -> Result<Value, String> {
-    let stream = connect(socket_path).await?;
-
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params.unwrap_or_default(),
-    });
-
-    // 先拆再写:两半都要。`tokio::io::split` 对两种流都成立,不像
-    // `UnixStream::into_split` 只属于 Unix 那一种。
-    let (reader, mut writer) = tokio::io::split(stream);
-    writer
-        .write_all(req.to_string().as_bytes())
+    Connection::open(socket_path)
         .await
-        .map_err(|e| e.to_string())?;
-    writer.write_all(b"\n").await.map_err(|e| e.to_string())?;
-    writer.flush().await.map_err(|e| e.to_string())?;
-
-    let mut lines = BufReader::new(reader).lines();
-    let line = lines
-        .next_line()
+        .map_err(connection_error)?
+        .call(method, params)
         .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "守护进程无响应".to_string())?;
+}
 
-    let resp: Value = serde_json::from_str(&line).map_err(|e| format!("响应解析失败: {e}"))?;
+pub(crate) fn connection_error(error: io::Error) -> String {
+    format!("无法连接守护进程（是否已启动？）: {error}")
+}
 
-    if let Some(err) = resp.get("error") {
-        let msg = err
-            .get("message")
-            .and_then(|m| m.as_str())
-            .unwrap_or("未知错误");
-        return Err(msg.to_string());
+pub(crate) struct Connection {
+    reader: BufReader<tokio::io::ReadHalf<IpcStream>>,
+    writer: tokio::io::WriteHalf<IpcStream>,
+}
+
+impl Connection {
+    pub(crate) async fn open(socket_path: &Path) -> io::Result<Self> {
+        let (reader, writer) = tokio::io::split(connect(socket_path).await?);
+        Ok(Self {
+            reader: BufReader::new(reader),
+            writer,
+        })
     }
 
-    resp.get("result")
-        .cloned()
-        .ok_or_else(|| "响应缺少 result".to_string())
+    pub(crate) async fn call(
+        &mut self,
+        method: &str,
+        params: Option<serde_json::Map<String, Value>>,
+    ) -> Result<Value, String> {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params.unwrap_or_default(),
+        });
+
+        self.writer
+            .write_all(req.to_string().as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.writer
+            .write_all(b"\n")
+            .await
+            .map_err(|e| e.to_string())?;
+        self.writer.flush().await.map_err(|e| e.to_string())?;
+
+        let mut line = String::new();
+        let bytes = self
+            .reader
+            .read_line(&mut line)
+            .await
+            .map_err(|e| e.to_string())?;
+        if bytes == 0 {
+            return Err("守护进程无响应".into());
+        }
+
+        let resp: Value = serde_json::from_str(&line).map_err(|e| format!("响应解析失败: {e}"))?;
+
+        if let Some(err) = resp.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("未知错误");
+            return Err(msg.to_string());
+        }
+
+        resp.get("result")
+            .cloned()
+            .ok_or_else(|| "响应缺少 result".to_string())
+    }
 }
 
 /// Convenience: build a params map from `(key, value)` pairs.

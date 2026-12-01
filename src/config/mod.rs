@@ -1,6 +1,11 @@
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+mod root_save;
+pub use root_save::{RootSaveRule, normalize_root_save_rules};
+pub(crate) use root_save::{split_name, valid_root_file_path};
 mod locations;
 mod lock;
 mod paths;
@@ -94,7 +99,7 @@ pub struct GameConfig {
     #[serde(default)]
     pub launch_args: Vec<String>,
     /// Where this game keeps its saves. Empty means "not configured yet".
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_save_paths")]
     pub save_paths: Vec<SavePath>,
     /// 这款游戏在云端的身份：**第一次上传时定下来，之后粘住**。
     ///
@@ -187,8 +192,7 @@ pub struct GameConfig {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// How a save path is interpreted. The three kinds exist so that the same
-/// configuration can be understood on Linux (under wine) and on Windows.
+/// How a save path is interpreted on Linux (under Wine) and Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SavePathKind {
@@ -201,6 +205,9 @@ pub enum SavePathKind {
     Relative,
     /// Absolute path on this machine: not portable, never mapped to Windows.
     Absolute,
+    /// Relative file rules anchored at the game root; never the whole directory.
+    #[serde(rename = "root_whitelist")]
+    RootWhitelist,
 }
 
 impl SavePathKind {
@@ -229,6 +236,7 @@ impl SavePathKind {
             Self::Windows => "windows",
             Self::Relative => "relative",
             Self::Absolute => "absolute",
+            Self::RootWhitelist => "root_whitelist",
         }
     }
 }
@@ -250,15 +258,37 @@ pub struct SavePath {
     /// `*.log` or `cache/`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<RootSaveRule>,
 }
 
 impl SavePath {
+    pub fn root_whitelist(rules: Vec<RootSaveRule>) -> Result<Self, String> {
+        let mut save = Self::new(SavePathKind::RootWhitelist, ".");
+        save.rules = normalize_root_save_rules(&rules)?;
+        Ok(save)
+    }
+
+    pub fn root_rules(&self) -> Result<Option<Vec<RootSaveRule>>, String> {
+        if self.kind == SavePathKind::RootWhitelist {
+            if self.path != "." || self.mount.is_some() || !self.exclude.is_empty() {
+                return Err("根目录白名单的位置必须是 .，不能指定挂载或排除规则".into());
+            }
+            normalize_root_save_rules(&self.rules).map(Some)
+        } else if self.rules.is_empty() {
+            Ok(None)
+        } else {
+            Err("只有根目录白名单模式可指定白名单规则".into())
+        }
+    }
+
     pub fn new(kind: SavePathKind, path: impl Into<String>) -> Self {
         Self {
             kind,
             mount: None,
             path: path.into(),
             exclude: Vec::new(),
+            rules: Vec::new(),
         }
     }
 
@@ -274,6 +304,7 @@ impl SavePath {
             SavePathKind::Windows => "windows 路径",
             SavePathKind::Relative => "相对游戏目录",
             SavePathKind::Absolute => "绝对路径（仅本机）",
+            SavePathKind::RootWhitelist => "游戏根目录白名单",
         };
         if self.exclude.is_empty() {
             format!("{}（{}）", self.path, kind)
@@ -305,6 +336,8 @@ impl<'de> Deserialize<'de> for SavePath {
             path: String,
             #[serde(default)]
             exclude: Vec<String>,
+            #[serde(default)]
+            rules: Vec<RootSaveRule>,
         }
 
         #[derive(Deserialize)]
@@ -314,16 +347,38 @@ impl<'de> Deserialize<'de> for SavePath {
             Detailed(Detailed),
         }
 
-        Ok(match Repr::deserialize(deserializer)? {
+        let mut save = match Repr::deserialize(deserializer)? {
             Repr::Simple(path) => SavePath::inferred(path),
             Repr::Detailed(d) => SavePath {
                 mount: d.mount,
                 kind: d.kind.unwrap_or_else(|| SavePathKind::infer(&d.path)),
                 path: d.path,
                 exclude: d.exclude,
+                rules: d.rules,
             },
-        })
+        };
+        if let Some(rules) = save.root_rules().map_err(serde::de::Error::custom)? {
+            save.rules = rules;
+        }
+        Ok(save)
     }
+}
+
+fn deserialize_save_paths<'de, D>(deserializer: D) -> Result<Vec<SavePath>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let saves = Vec::<SavePath>::deserialize(deserializer)?;
+    if saves.len() > 1
+        && saves
+            .iter()
+            .any(|save| save.kind == SavePathKind::RootWhitelist)
+    {
+        return Err(serde::de::Error::custom(
+            "根目录白名单模式只能有一个存档位置",
+        ));
+    }
+    Ok(saves)
 }
 
 impl Config {

@@ -61,6 +61,10 @@ pub fn resolve_save_path(
     save: &SavePath,
 ) -> Result<PathBuf, String> {
     match save.kind {
+        SavePathKind::RootWhitelist => {
+            save.root_rules()?;
+            Ok(game_dir.to_path_buf())
+        }
         SavePathKind::Relative => {
             let relative = save.path.trim();
             if relative.is_empty() {

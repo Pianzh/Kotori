@@ -5,15 +5,13 @@
 //! 的是哪一条、那一版多大 —— 都从本机缓存那份索引里查，零网络）。
 
 use super::*;
+use crate::config::{Config, GameConfig};
+use crate::sync::index::CloudIndex;
 
 impl Daemon {
     /// Everything the settings page needs, with no secret values in it.
     pub(in crate::daemon) async fn rpc_sync_status(&self) -> Result<Value, String> {
-        // ⚠ **拿快照，不是拿读锁**：下面还要去读云端索引（`cloud_index_view`），而它自己
-        // 也要再取一次配置读锁。把读锁跨着那个 `await` 持有会**自己等自己** —— tokio 的
-        // 读写锁是公平的：一旦有写者（用户点「给这一款新建一条」时的 `sync.resolve`）在
-        // 排队，这次新的读请求也得排在那个写者后面，而写者正等着我们手里的读锁。整台
-        // daemon 就此僵住（2026-09-26 用户报的"点新建之后卡在启动中"）。
+        // 用同一份配置快照查询记录和目标索引，不把配置锁带进后续查询。
         let config = self.config.read().await.clone();
         let settings = config.sync.clone();
         let rclone =
@@ -52,84 +50,14 @@ impl Daemon {
             .unwrap_or_default();
 
         // 每款还要报"它现在绑的是云端哪一条"（用户 2026-09-24：单游戏页要显示当前绑定，
-        // 并且能换绑 / 新建）。云端名字与摘要从**本机缓存那份索引**里查（零网络，见
-        // `cloud_index_view`）；查不到就空着 —— 那是"索引里还没有这一条"，不是错误。
-        let index = match self.cloud_index_view(false).await {
-            Ok(view) => view.index,
-            Err(error) => {
-                tracing::debug!("报同步状态时读不到索引（不影响别的）: {error}");
-                None
-            }
-        };
-        let cloud_of = |cloud_id: &str| -> (String, u64, String, u64) {
-            let Some(index) = &index else {
-                return (String::new(), 0, String::new(), 0);
-            };
-            match index
-                .games
-                .iter()
-                .find(|game| game.identity.cloud_id == cloud_id)
-            {
-                Some(game) => (
-                    game.identity.name.clone(),
-                    game.versions as u64,
-                    game.latest.clone().unwrap_or_default(),
-                    game.size,
-                ),
-                None => (String::new(), 0, String::new(), 0),
-            }
-        };
+        // 并且能换绑 / 新建）。缺缓存时也不联网，查询设置不能发起云端扫描。
+        let index = status_index(&settings);
 
         let mut games: Vec<Value> = config
             .games
             .iter()
             .map(|(id, game)| {
-                // Report a location that cannot be resolved *now* (an unplugged
-                // disk, a removed prefix) instead of failing later at sync time.
-                let (count, location_problem) = match sync::targets(game, &config) {
-                    Ok(targets) => (targets.len(), Value::Null),
-                    Err(error) => (0, Value::String(error)),
-                };
-                let cloud_id = game.cloud_id.clone().unwrap_or_default();
-                let (cloud_name, cloud_versions, cloud_latest, cloud_size) = if cloud_id.is_empty()
-                {
-                    (String::new(), 0, String::new(), 0)
-                } else {
-                    cloud_of(&cloud_id)
-                };
-                // 这一款**退出后不会自动上传**的原因（`None` = 会自动传）。
-                //
-                // ⚠ 用户 2026-09-28 在 Windows 上报的就是"退出后没有自动上传"，而界面
-                // 从前一个字都不说：用户只能看到"手动能传"，没法知道是**哪一道闸门**
-                // 关着。这里报的是与日志、与 `actions::sync_after_game_exit` 同一份判据
-                // （`exit_upload_gate`），所以界面说的和日志说的不会分叉。
-                //
-                // ⚠ 第三问（§6.6 闸门 b）是**会话里**的状态：这一款在这个 daemon 这一趟
-                // 运行里还没有经过启动前的对账 ⇒ 现在起一局、退出，是不会自动上传的。
-                // 一并报出来（同一份判据、同一份文案），界面不必自己拼这句话。
-                let auto_upload_blocked =
-                    match exit_upload_gate(id, &config, self.sync.launch_sync.is_settled(id)) {
-                        Ok(_) => Value::Null,
-                        Err(refusal) => json!({
-                            "reason": refusal.reason.code(),
-                            "detail": refusal.detail,
-                        }),
-                    };
-                json!({
-                    "id": id,
-                    "name": game.name,
-                    "locations": count,
-                    "location_problem": location_problem,
-                    "auto_upload_blocked": auto_upload_blocked,
-                    "last": records.get(id),
-                    // 当前绑定：身份 id 与落点是本机记的，名字与摘要是索引里的镜像。
-                    "cloud_id": cloud_id,
-                    "cloud_key": game.cloud_dir.clone().unwrap_or_default(),
-                    "cloud_name": cloud_name,
-                    "cloud_versions": cloud_versions,
-                    "cloud_latest": cloud_latest,
-                    "cloud_size": cloud_size,
-                })
+                self.sync_game_row(&config, id, game, index.as_ref(), records.get(id))
             })
             .collect();
         games.sort_by(|a, b| {
@@ -142,6 +70,8 @@ impl Daemon {
         Ok(json!({
             "settings": settings,
             "enabled": settings.enabled,
+            "background_auto_sync": settings.background_auto_sync,
+            "background_sync": self.background_sync.status(),
             "engine": settings.engine,
             "engine_label": settings.engine.label(),
             "rclone": rclone,
@@ -166,5 +96,122 @@ impl Daemon {
             "keep_versions_max": MAX_KEEP_VERSIONS,
             "games": games,
         }))
+    }
+
+    /// 详情页只查这一款；读缓存缺失时不会访问云端。
+    pub(in crate::daemon) async fn rpc_sync_game_status(&self, id: &str) -> Result<Value, String> {
+        let config = self.config.read().await.clone();
+        let daemon = self.clone_shares();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let game = config
+                .games
+                .get(&id)
+                .ok_or_else(|| format!("配置中找不到游戏: {id}"))?;
+            let record = daemon
+                .sync
+                .records
+                .lock()
+                .ok()
+                .and_then(|rows| rows.get(&id).cloned());
+            let index = status_index(&config.sync);
+            Ok(daemon.sync_game_row(&config, &id, game, index.as_ref(), record.as_ref()))
+        })
+        .await
+        .map_err(|error| format!("读取游戏同步状态失败：{error}"))?
+    }
+
+    fn sync_game_row(
+        &self,
+        config: &Config,
+        id: &str,
+        game: &GameConfig,
+        index: Option<&CloudIndex>,
+        record: Option<&SyncRecord>,
+    ) -> Value {
+        let (count, scope, location_problem) =
+            match sync::targets(game, config).and_then(|targets| {
+                let scope = sync::root_scope::RootScope::from_targets(&targets)?;
+                Ok((targets.len(), scope))
+            }) {
+                Ok((count, scope)) => (count, scope, None),
+                Err(error) => (0, None, Some(error)),
+            };
+        let cloud_id = game.cloud_id.as_deref().unwrap_or_default();
+        let cloud = index.filter(|_| !cloud_id.is_empty()).and_then(|index| {
+            index
+                .games
+                .iter()
+                .find(|game| game.identity.cloud_id == cloud_id)
+        });
+        // 与退出自动上传共用闸门和原因，界面无需重新判断。
+        let auto_upload_blocked =
+            exit_upload_gate(id, config, self.sync.launch_sync.is_settled(id))
+                .err()
+                .map(
+                    |refusal| json!({ "reason": refusal.reason.code(), "detail": refusal.detail }),
+                );
+        json!({
+            "id": id,
+            "name": game.name,
+            "locations": count,
+            "save_paths": scope,
+            "location_problem": location_problem,
+            "auto_upload_blocked": auto_upload_blocked,
+            "last": record,
+            "cloud_id": cloud_id,
+            "cloud_key": game.cloud_dir.as_deref().unwrap_or_default(),
+            "cloud_name": cloud.map(|game| game.identity.name.as_str()).unwrap_or_default(),
+            "cloud_versions": cloud.map(|game| game.versions).unwrap_or_default(),
+            "cloud_latest": cloud.and_then(|game| game.latest.as_deref()).unwrap_or_default(),
+            "cloud_save_paths": cloud.and_then(|game| game.save_paths.as_ref()),
+            "cloud_size": cloud.map(|game| game.size).unwrap_or_default(),
+        })
+    }
+}
+
+fn status_index(settings: &SyncConfig) -> Option<CloudIndex> {
+    let signature = sync::signature::of(settings)?;
+    sync::index_cache::read_at(&crate::config::data_dir(), &signature)?.index
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{call, daemon_at};
+    use super::*;
+
+    #[tokio::test]
+    async fn background_setting_round_trips_without_changing_the_master_switch() {
+        let (daemon, path) = daemon_at(Keyring::memory());
+        let initial = call(&daemon, "sync.status", "").await;
+        assert_eq!(initial["result"]["background_auto_sync"], true);
+        // 旧配置可能已开总开关、目标却无效；用户仍可以禁用后台同步。
+        let mut config: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        config.sync.bucket.clear();
+        crate::config::save_to(&path, &config).unwrap();
+        let saved = call(
+            &daemon,
+            "sync.set_settings",
+            r#"{"background_auto_sync":false}"#,
+        )
+        .await;
+        assert_eq!(saved["result"]["settings"]["background_auto_sync"], false);
+        let status = call(&daemon, "sync.status", "").await;
+        assert_eq!(status["result"]["background_auto_sync"], false);
+        assert_eq!(status["result"]["enabled"], true);
+        assert_eq!(status["result"]["settings"]["bucket"], "");
+        let disk: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(!disk.sync.background_auto_sync);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn single_game_status_matches_the_same_row_in_settings() {
+        let (daemon, path) = daemon_at(Keyring::memory());
+        let single = call(&daemon, "sync.game_status", r#"{"id":"demo"}"#).await;
+        let status = call(&daemon, "sync.status", "").await;
+        assert_eq!(single["result"]["id"], "demo", "{single}");
+        assert_eq!(single["result"], status["result"]["games"][0]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

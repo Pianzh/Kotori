@@ -1,0 +1,142 @@
+import { Tokens } from "../theme.slint";
+import { IconButton } from "../widgets/base.slint";
+import { StdButton } from "../widgets/buttons.slint";
+import { Switch, TextField } from "../widgets/controls.slint";
+
+export struct RootSaveRow { kind: int, path: string }
+
+export global RootSaveBoard {
+    in-out property <bool> enabled;
+    in-out property <[RootSaveRow]> rows;
+    in-out property <int> rows-revision: -1;
+    in-out property <int> detail-seed: -1;
+    in-out property <string> validation;
+    in-out property <string> browse-error;
+    in-out property <string> sample;
+    in-out property <[string]> conversions;
+    in-out property <string> preview;
+
+    callback toggled(bool);
+    callback add-rule(int);
+    callback remove-rule(int);
+    callback edit-rule(int, string);
+    callback browse-rule(int);
+    callback convert(int);
+    callback preview-requested();
+}
+
+export component RootSaveToggle inherits HorizontalLayout {
+    callback toggled(bool);
+
+    padding: 12px;
+    spacing: 12px;
+    Text {
+        text: "存档在游戏根目录";
+        color: Tokens.text;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+    }
+    VerticalLayout {
+        alignment: center;
+        Switch {
+            checked <=> RootSaveBoard.enabled;
+            toggled => { root.toggled(self.checked); }
+        }
+    }
+}
+
+export component RootSaveForm inherits VerticalLayout {
+    in property <bool> browse-enabled;
+    in property <string> path-hint;
+
+    padding: 12px;
+    spacing: 8px;
+
+    root-description := Text {
+        text: "白名单请填相对路径。{数字} 匹配一位或多位 0–9，例如 SAVE{数字}.DAT。浏览和预览基于已保存的游戏根目录。"
+            + (root.path-hint == "" ? "" : "\n" + root.path-hint);
+        color: Tokens.text-3;
+        font-size: 1rem * (12 / 14);
+        wrap: word-wrap;
+    }
+
+    for entry[index] in RootSaveBoard.rows : rule-row := HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: entry.kind == 0 ? "文件" : entry.kind == 1 ? "文件夹" : "编号文件";
+            color: Tokens.text;
+            min-width: 66px;
+            vertical-alignment: center;
+        }
+        TextField {
+            horizontal-stretch: 1;
+            text: entry.path;
+            placeholder: entry.kind == 0 ? "save.dat" : entry.kind == 1 ? "savedata" : "SAVE{数字}.DAT";
+            edited(text) => { RootSaveBoard.edit-rule(index, text); }
+        }
+        StdButton {
+            label: "浏览…";
+            button-width: 68px;
+            button-enabled: root.browse-enabled;
+            clicked => { RootSaveBoard.browse-rule(index); }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                glyph: "\u{E74D}";
+                icon-size: 13px;
+                clicked => { RootSaveBoard.remove-rule(index); }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        StdButton { label: "添加文件"; button-width: 88px; clicked => { RootSaveBoard.add-rule(0); } }
+        StdButton { label: "添加文件夹"; button-width: 102px; clicked => { RootSaveBoard.add-rule(1); } }
+        StdButton { label: "添加编号文件"; button-width: 116px; clicked => { RootSaveBoard.add-rule(2); } }
+        StdButton {
+            label: "预览命中";
+            button-width: 90px;
+            button-enabled: RootSaveBoard.validation == "";
+            clicked => { RootSaveBoard.preview-requested(); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    if RootSaveBoard.sample != "" : Text {
+        text: "样例：" + RootSaveBoard.sample + "。请选择要替换为 {数字} 的一段。";
+        color: Tokens.text;
+        wrap: word-wrap;
+    }
+    for option[index] in RootSaveBoard.conversions : HorizontalLayout {
+        spacing: 8px;
+        StdButton {
+            label: "转为编号规则";
+            button-width: 112px;
+            clicked => { RootSaveBoard.convert(index); }
+        }
+        Text {
+            text: option;
+            color: Tokens.text;
+            wrap: word-wrap;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+    }
+    if RootSaveBoard.browse-error != "" : Text {
+        text: RootSaveBoard.browse-error;
+        color: Tokens.warn;
+        wrap: word-wrap;
+    }
+    if RootSaveBoard.validation != "" : Text {
+        text: RootSaveBoard.validation;
+        color: Tokens.warn;
+        wrap: word-wrap;
+    }
+    if RootSaveBoard.preview != "" : Text {
+        text: RootSaveBoard.preview;
+        color: Tokens.text;
+        wrap: word-wrap;
+    }
+}

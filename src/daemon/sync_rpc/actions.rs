@@ -7,13 +7,19 @@
 use serde_json::{Value, json};
 
 use crate::config::{SyncConfig, SyncEngine};
+use crate::scale::ScaleEngine;
 use crate::secrets::Keyring;
 use crate::sync::archive;
+use crate::sync::{baseline, decision, root_scope::RootScope};
 
+use super::scope::ScopedVersion;
 use super::{
     CHECK_TIMEOUT, Daemon, ExitUpload, GameOutcome, Refusal, SETTLE_DELAY, SkipReason,
     exit_upload_gate, sync,
 };
+
+mod upload;
+use upload::UploadMode;
 
 /// 「恢复」自己的总上限：它要下载、解包、再铺回本机，比"点开看一眼"慢得多 ——
 /// 网络卡住时用户不该无限等，而正常的一次恢复也绝不能被误杀（BUG-12）。
@@ -113,40 +119,16 @@ impl Daemon {
             let (name, targets) = match self.sync_targets(&id).await {
                 Ok(pair) => pair,
                 Err(error) => {
-                    outcomes.push(GameOutcome::failed(&id, &id, error));
+                    let outcome = GameOutcome::failed(&id, &id, error);
+                    self.sync.remember(&id, "上传", &outcome);
+                    outcomes.push(outcome);
                     continue;
                 }
             };
-            // 身份在这一刻定下来（第一次上传 = 这台机器认领这一款），并写进包里 ——
-            // 取回之前比的就是它（见 `crate::sync::cloud::identity_match`）。
-            let packed = match self.pack_identity(&runner, &id, &name, &targets).await {
-                Ok(packed) => packed,
-                Err(error) => {
-                    outcomes.push(GameOutcome::failed(&id, &name, error));
-                    continue;
-                }
-            };
-            let outcome = runner
-                .upload(
-                    &id,
-                    &name,
-                    &packed.cloud_key,
-                    &targets,
-                    Some(&packed.identity),
-                )
+            let outcome = self
+                .upload_game(&runner, &settings, &id, &name, &targets, UploadMode::Manual)
                 .await;
             self.sync.remember(&id, "上传", &outcome);
-            if outcome.ok {
-                // 索引：**尽力而为**（写坏了不影响"这一版已经上去了"这件事）。
-                // 带上这一版的内容值：索引里那条 `latest_digest` 就是判定"云端最新
-                // 与本机是不是同一版"的依据（PLATFORMS.md §6.6 第 1 步）。
-                self.refresh_index_for(&runner, &id, outcome.digest.as_deref())
-                    .await;
-                // 基线也跟着走（§6.6 第 3 步）：上传成功是它**唯一**两个更新时机之一
-                // （另一个是取回成功）。不写的话，下一次启动会把"我自己刚传上去的那一版"
-                // 当成"云端动了"，再拉回来一遍。
-                self.note_uploaded_baseline(&id, &outcome, &targets);
-            }
             outcomes.push(outcome);
         }
 
@@ -273,6 +255,14 @@ impl Daemon {
         let (name, targets) = self.sync_targets(game_id).await?;
         let cloud_id = self.cloud_id_of(game_id).await?;
 
+        if version.is_none()
+            && let Some(outcome) = self
+                .restore_scoped_conflict(game_id, &name, &settings, &targets)
+                .await?
+        {
+            return Ok(json!({ "ok": outcome.ok, "game": outcome }));
+        }
+
         let cloud_key = self.cloud_key_of(game_id).await?;
         let outcome = tokio::time::timeout(
             RESTORE_TIMEOUT,
@@ -321,10 +311,10 @@ impl Daemon {
     /// 函数、不受单款开关限制，用户看到的现象正是"手动能传、自动不传"，而没有任何一处
     /// 说得清原因。判据与文案只有一份：`exit_upload::exit_upload_gate`。
     ///
-    /// 末尾那行**分步耗时**是给"退出后过了很久才传完 / 根本没传完"用的：一次真实往返
-    /// 串着 `pack_identity`（读云端）→ `upload`（打包 + 分块传）→ `refresh_index_for`
-    /// （又一次网络往返），三段哪段慢，日志里一眼就有答案。
     pub(in crate::daemon) async fn sync_after_game_exit(&self, game_id: &str) -> ExitUpload {
+        // 先预留前台；后台也要避开游戏退出到运行环境刷完盘之间的窗口。
+        let _foreground = self.background_sync.foreground().await;
+        let _target = self.background_sync.target.read().await;
         let started = std::time::Instant::now();
         // 闸门第三问是"本次启动前跟云端对上过账了吗"（§6.6 闸门 b）。**在这里读、
         // 不在这里撤**：那块牌子的意思是"这一局已经对上过账"，一局玩完传上去了这句话
@@ -367,44 +357,133 @@ impl Daemon {
 
         // Let wineserver finish flushing whatever the game just wrote.
         tokio::time::sleep(SETTLE_DELAY).await;
+        if self
+            .engine
+            .list_sessions()
+            .await
+            .iter()
+            .any(|session| session.game_id.as_deref() == Some(game_id))
+        {
+            let error = "游戏已经重新运行，跳过上一局的退出上传".to_string();
+            self.sync
+                .remember_note(game_id, "上传", false, error.clone());
+            return ExitUpload::Failed(error);
+        }
 
-        // 身份先定下来：包要带着它上云（第一次上传就在这一刻认领）。
-        let identity_started = std::time::Instant::now();
-        let packed = match self.pack_identity(&runner, game_id, &name, &targets).await {
-            Ok(packed) => packed,
+        let local_scope = match RootScope::from_targets(&targets) {
+            Ok(scope) => scope,
+            Err(error) => return ExitUpload::Failed(error),
+        };
+        let old = baseline::load(game_id);
+        let mode = crate::daemon::index_download::ReadMode::Automatic;
+        let view = match self.strict_index(&settings, mode).await {
+            Ok(view) => view,
             Err(error) => {
+                let error = format!("云端索引无法确认，已跳过退出上传：{error}");
                 self.sync
                     .remember_note(game_id, "上传", false, error.clone());
                 return ExitUpload::Failed(error);
             }
         };
-        let identity_took = identity_started.elapsed();
+        let cloud_id = self.cloud_id_of(game_id).await.ok().flatten();
+        let cloud =
+            super::launch_cloud::CloudNow::from_index(view.index.as_ref(), cloud_id.as_deref());
+        let mut upload_mode = UploadMode::Exit;
+        if local_scope.is_some()
+            || cloud.scope().is_some()
+            || old.as_ref().is_some_and(|old| old.save_paths.is_some())
+        {
+            let fresh = self
+                .read_launch_cloud(
+                    game_id,
+                    &settings,
+                    crate::daemon::index_download::ReadMode::Force,
+                )
+                .await;
+            upload_mode = UploadMode::ScopedExit {
+                previous: match fresh.state() {
+                    decision::CloudState::Known { stamp, .. } => Some(stamp.to_owned()),
+                    _ => None,
+                },
+            };
+            let digest = match archive::local_digest(&targets) {
+                Ok(digest) => digest,
+                Err(error) => {
+                    self.sync.remember_note(game_id, "上传", false, &error);
+                    return ExitUpload::Failed(error);
+                }
+            };
+            let decision = decision::decide_scoped(
+                &decision::LocalState {
+                    mtime_ms: 0,
+                    digest: Some(&digest),
+                },
+                local_scope.as_ref(),
+                old.as_ref(),
+                &fresh.state(),
+                fresh.scope(),
+            );
+            let detail = match decision {
+                decision::Decision::UploadLater => "",
+                decision::Decision::Ask { .. }
+                    if fresh.digest().is_some()
+                        && self
+                            .sync
+                            .launch_sync
+                            .scoped_conflicts
+                            .upload_allowed(game_id, &fresh, &targets) =>
+                {
+                    ""
+                }
+                decision::Decision::Nothing | decision::Decision::AdoptBaseline { .. } => {
+                    "本机与云端存档范围及内容一致，无需上传"
+                }
+                decision::Decision::NoSync { ref reason } => reason,
+                _ => "本机与云端存档范围或内容已变化，请重新核对后同步",
+            };
+            if !detail.is_empty() {
+                self.sync.remember_note(game_id, "上传", false, detail);
+                return ExitUpload::Skipped(Refusal {
+                    reason: SkipReason::LaunchSyncNotDone,
+                    detail: detail.into(),
+                });
+            }
+            if let decision::CloudState::Known {
+                stamp,
+                digest: Some(digest),
+            } = fresh.state()
+            {
+                let result = async {
+                    let id = cloud_id.as_deref().ok_or("本机未绑定云端存档")?;
+                    let key = self.cloud_key_of(game_id).await?;
+                    self.verify_scoped_version(
+                        &runner,
+                        &settings,
+                        (&key, id),
+                        ScopedVersion {
+                            stamp,
+                            digest,
+                            scope: fresh.scope(),
+                        },
+                    )
+                    .await
+                }
+                .await;
+                if let Err(error) = result {
+                    self.sync.remember_note(game_id, "上传", false, &error);
+                    return ExitUpload::Failed(error);
+                }
+            }
+        }
 
-        let upload_started = std::time::Instant::now();
-        let outcome = runner
-            .upload(
-                game_id,
-                &name,
-                &packed.cloud_key,
-                &targets,
-                Some(&packed.identity),
-            )
+        let outcome = self
+            .upload_game(&runner, &settings, game_id, &name, &targets, upload_mode)
             .await;
-        let upload_took = upload_started.elapsed();
         self.sync.remember(game_id, "上传", &outcome);
         if outcome.ok {
-            // 索引：**尽力而为** —— 这里出错只记日志，绝不让同步报错。
-            // 内容值取自刚上云的那一版（打包顺手算的），不在本机再算一遍。
-            let index_started = std::time::Instant::now();
-            self.refresh_index_for(&runner, game_id, outcome.digest.as_deref())
-                .await;
-            // 基线跟上（§6.6 第 3 步）：上传成功之后"我认账的那一版"就是刚上去的这一版。
-            self.note_uploaded_baseline(game_id, &outcome, &targets);
             tracing::info!(
-                "{game_id}: 退出后已同步存档（全程 {:?}：认身份 {identity_took:?} / \
-                 上传 {upload_took:?} / 索引 {:?}）",
-                started.elapsed(),
-                index_started.elapsed()
+                "{game_id}: 退出后已同步存档（全程 {:?}）",
+                started.elapsed()
             );
             ExitUpload::Uploaded
         } else {

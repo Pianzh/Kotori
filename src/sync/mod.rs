@@ -58,6 +58,7 @@ pub mod index;
 pub mod index_cache;
 pub mod matching;
 pub mod pairing;
+pub mod root_scope;
 pub mod runner;
 pub mod selfcheck;
 pub mod signature;
@@ -81,7 +82,9 @@ pub(crate) mod decision;
 mod rclone_args;
 mod rclone_env;
 mod remote_paths;
+pub(crate) mod root_whitelist;
 mod save_targets;
+mod scratch;
 mod snapshots;
 #[cfg(test)]
 mod testing;
@@ -97,6 +100,7 @@ pub use remote_paths::{
     game_remote, index_delta_path, index_log_path, index_main_path, package_remote, parent_dir,
     remote_root, save_key,
 };
+pub use root_whitelist::enumerate_root_save_rule;
 pub use save_targets::{SaveTarget, targets};
 // `stamp_time` 也带出去：横幅要判"本机缓存的那份索引过期了没有"（§6.8 A 第 2 条），
 // 而"过期"是拿缓存自己的 `cached_at` 与本机时钟比出来的 —— 解析那一个时间戳只有

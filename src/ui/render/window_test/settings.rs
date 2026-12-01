@@ -55,6 +55,15 @@ pub(super) fn settings_page(mut ui: Ui) {
     }
     ui.app.daemon_connected = Some(true);
     ui.app.daemon_paused = false;
+    ui.app.background_auto_sync = Some(false);
+    render(&mut ui);
+    let board = ui.window.global::<SyncBoard>();
+    assert!(!board.get_background_auto_sync());
+    assert!(
+        board.get_background_toggle_available(),
+        "独立于云同步总开关"
+    );
+    assert_eq!(count(&ui, "Switch"), 1, "设置页实际包含自动后台同步开关");
     // 一句话 + 它的好坏都由写入点给（B13）：这里要**两种颜色都画一遍**。
     ui.app.service_msg = Some(FormMsg::ok("后台服务已停止（正在玩的游戏不受影响）"));
     ui.app.service_busy = true;
@@ -318,6 +327,7 @@ pub(super) fn settings_page(mut ui: Ui) {
     assert_eq!(entry.exclude, "*.log");
     window.invoke_remove_save(0);
     assert!(draft().save_paths.is_empty());
+    root_saves_callbacks(&window);
 
     // 改一笔 = 挂一次防抖自动保存(这里只断言它真的排上了;写回由 app.rs 的单测盯)。
     let generation = with_ui(|ui| ui.app.autosave_generation);
@@ -491,4 +501,35 @@ pub(super) fn settings_page(mut ui: Ui) {
             ui.window.set_game_open(false);
         });
     }
+}
+
+fn root_saves_callbacks(window: &AppWindow) {
+    let board = window.global::<RootSaveBoard>();
+    window.invoke_add_save();
+    let generation = with_ui(|ui| ui.app.autosave_generation);
+    board.invoke_toggled(true);
+    assert!(board.get_enabled());
+    assert_eq!(window.get_saves().row_count(), 0);
+    board.invoke_add_rule(2);
+    board.invoke_edit_rule(0, "/outside/SAVE{数字}.DAT".into());
+    assert!(!board.get_validation().is_empty());
+    board.invoke_edit_rule(0, "SAVE{数字}.DAT".into());
+    assert!(board.get_validation().is_empty());
+    assert!(window.get_saves_dirty());
+    let paths = with_ui(|ui| ui.app.draft.as_ref().unwrap().save_paths.clone());
+    assert_eq!(
+        save_paths_to_json(&paths),
+        serde_json::json!([
+            {"kind":"root_whitelist", "path":".", "rules": [{"kind":"numbered","path":"SAVE{数字}.DAT"}]}
+        ])
+    );
+    board.invoke_toggled(false);
+    assert_eq!(window.get_saves().row_count(), 1);
+    board.invoke_toggled(true);
+    assert_eq!(board.get_rows().row_data(0).unwrap().path, "SAVE{数字}.DAT");
+    assert_eq!(with_ui(|ui| ui.app.autosave_generation), generation);
+    window.invoke_back();
+    window.invoke_open_game("demo".into());
+    assert!(!board.get_enabled(), "离页前未保存的根目录开关不应保留");
+    assert!(!window.get_saves_dirty());
 }

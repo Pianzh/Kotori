@@ -87,6 +87,15 @@ impl RcloneZip {
         args: &[String],
         timeout: Duration,
     ) -> Result<String, SyncError> {
+        let stdout = self.run_stdout(args, timeout).await?;
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    }
+
+    pub(super) async fn run_stdout(
+        &self,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SyncError> {
         let env = self.env()?;
         let mut command = tokio::process::Command::new(&self.binary);
         command
@@ -126,7 +135,7 @@ impl RcloneZip {
             )));
         }
 
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        Ok(output.stdout)
     }
 
     /// `mkdir` 前缀目录是最便宜的一步，同时验到凭据、桶和写权限，而且幂等。
@@ -197,11 +206,9 @@ impl RcloneZip {
         let report = archive::pack(&zip, targets, chrono::Utc::now(), identity)
             .map_err(|e| SyncError::Command(format!("打包失败: {e}")))?;
 
-        // 本机一个存档目录都没有：上传一个空包只会往版本列表里塞垃圾。
-        // 两个引擎共用这条判据（见 `Backend::send` 的契约）。
-        if report.locations.is_empty() {
-            return Ok(report);
-        }
+        report
+            .require_complete(targets)
+            .map_err(SyncError::Command)?;
 
         let remote = package_remote(&self.settings, game_id, stamp);
         let args = copyto_args(&zip.to_string_lossy(), &remote);

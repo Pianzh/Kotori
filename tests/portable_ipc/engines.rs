@@ -22,7 +22,12 @@ fn round_trip(engine: &str) {
     assert_eq!(
         fixture.rpc(
             "game.update",
-            json!({"id":"contract", "auto_watch":false, "save_paths":["saves"]})
+            json!({"id":"contract", "auto_watch":false, "save_paths":[{
+                "kind":"root_whitelist", "path":".", "rules":[
+                    {"kind":"folder", "path":"saves"},
+                    {"kind":"numbered", "path":"SAVE{数字}.DAT"}
+                ]
+            }]})
         )["result"]["success"],
         true
     );
@@ -36,8 +41,12 @@ fn round_trip(engine: &str) {
     let saves = fixture.dir.join("saves");
     std::fs::create_dir_all(saves.join("nested")).unwrap();
     let path = saves.join("nested/中文 progress.dat");
+    let numbered = fixture.dir.join("SAVE012.DAT");
+    let guard = fixture.dir.join("installed.EXE");
     std::fs::write(&path, b"version one\0\xff").unwrap();
     std::fs::write(saves.join("empty"), b"").unwrap();
+    std::fs::write(&numbered, b"slot twelve\0\xff").unwrap();
+    std::fs::write(&guard, b"installed before upload").unwrap();
     let response = fixture.rpc("sync.now", json!({"id":"contract"}));
     assert_eq!(response["result"]["ok"], true, "{engine}: {response}");
     let response = fixture.rpc("sync.versions", json!({"id":"contract"}));
@@ -53,10 +62,14 @@ fn round_trip(engine: &str) {
         2,
         "{engine}: {response}"
     );
+    std::fs::remove_file(&numbered).unwrap();
+    std::fs::write(&guard, b"installed after upload").unwrap();
     let response = fixture.rpc("sync.restore", json!({"id":"contract", "version":first}));
     assert_eq!(response["result"]["ok"], true, "{engine}: {response}");
     assert_eq!(std::fs::read(&path).unwrap(), b"version one\0\xff");
     assert!(std::fs::read(saves.join("empty")).unwrap().is_empty());
+    assert_eq!(std::fs::read(&numbered).unwrap(), b"slot twelve\0\xff");
+    assert_eq!(std::fs::read(&guard).unwrap(), b"installed after upload");
     fixture.shutdown();
     fixture.start();
     let response = fixture.rpc("sync.versions", json!({"id":"contract"}));

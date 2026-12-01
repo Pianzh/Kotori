@@ -22,12 +22,16 @@ mod native;
 
 mod cloud_delete;
 mod daemon;
+#[cfg(target_os = "linux")]
+mod gui_daemon_upgrade;
 mod library;
 mod pairing;
 mod session;
 mod sync;
+mod sync_background;
 mod sync_cloud;
 mod sync_exit_upload;
 mod sync_index;
 mod sync_launch;
+mod sync_root_whitelist;
 mod watch;

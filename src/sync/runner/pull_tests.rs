@@ -362,7 +362,7 @@ async fn a_package_matching_the_index_digest_is_laid_down() {
             "demo",
             std::slice::from_ref(&target),
             Some(CLOUD_ID),
-            Some(&digest),
+            Some(("20260901T000000Z", &digest)),
         )
         .await;
 
@@ -401,12 +401,12 @@ async fn a_package_whose_digest_disagrees_with_the_index_is_not_laid_down() {
             "demo",
             &[target(&saves, "savedata", "rel-savedata")],
             Some(CLOUD_ID),
-            Some(&expected),
+            Some(("20260901T000000Z", &expected)),
         )
         .await;
 
     assert!(
-        matches!(result, PullResult::Refused(_)),
+        matches!(result, PullResult::Unverified(_)),
         "对不上就不许铺：{result:?}"
     );
     let outcome = result.into_outcome();

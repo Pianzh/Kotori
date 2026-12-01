@@ -54,14 +54,17 @@ impl Daemon {
     }
 
     pub(super) async fn rpc_game_remove(&self, id: &str) -> Result<Value, String> {
-        self.mutate_config(|config| {
-            if !crate::game::remove_game(config, id) {
-                return Err(format!("配置中找不到游戏: {id}"));
-            }
-            tracing::info!("game.remove: {id}");
-            Ok(json!({ "success": true }))
-        })
-        .await
+        let reply = self
+            .mutate_config(|config| {
+                if !crate::game::remove_game(config, id) {
+                    return Err(format!("配置中找不到游戏: {id}"));
+                }
+                tracing::info!("game.remove: {id}");
+                Ok(json!({ "success": true }))
+            })
+            .await?;
+        self.background_sync.game_changed(id);
+        Ok(reply)
     }
 
     /// 扫一个目录,把它找到的游戏加进库里 —— `kotori add` 走的就是这条。

@@ -2,6 +2,8 @@
 
 import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "../theme.slint";
+import { SyncBoard } from "../state/sync-board.slint";
+import { Switch } from "../widgets/controls.slint";
 import { Divider, RevealItem } from "../widgets/base.slint";
 import { ConfigInfo, DebugPanelItem, EnvCheckRow, WineInfo } from "../types.slint";
 import { PathField } from "../widgets/path-field.slint";
@@ -85,9 +87,28 @@ export component SettingsPage inherits ScrollView {
                 spacing: 4px;
                 Text { text: "设置"; font-size: 28px; font-weight: 600; color: Tokens.text; }
                 Text {
-                    text: "后台服务、启动环境与配置文件位置。";
+                    text: "后台服务、自动后台同步、启动环境与配置文件位置。";
                     font-size: 14px;
                     color: Tokens.text-3;
+                }
+            }
+        }
+
+        RevealItem {
+            revealed: root.revealed;
+            step: 1;
+            bottom: 24px;
+            Group {
+                CardRow {
+                    title: "自动后台同步";
+                    description: SyncBoard.background-setting-error != ""
+                        ? SyncBoard.background-setting-error
+                        : "云同步启用时，打开 Kotori 会在后台同步已参与云同步的游戏。关闭后仍可在启动游戏时同步或手动同步。";
+                    Switch {
+                        checked <=> SyncBoard.background-auto-sync;
+                        enabled: SyncBoard.background-toggle-available;
+                        toggled => { SyncBoard.background-auto-sync-toggled(self.checked); }
+                    }
                 }
             }
         }

@@ -124,6 +124,9 @@ fn push_shell(ui: &mut Ui) {
 /// 2 未连接. "Still retrying" is a different thing to tell a user than "gave
 /// up" — with the retry counter spent, a "重连" button is the only way back.
 fn connection_label(app: &App) -> (String, i32) {
+    if !app.daemon_paused && app.daemon_startup == daemon_startup::StartupState::Deferred {
+        return ("等待后台服务升级…".to_string(), 0);
+    }
     match app.daemon_connected {
         Some(true) => ("已连接".to_string(), 1),
         Some(false) if app.retry_attempts > 0 && app.retry_attempts <= MAX_AUTO_RETRIES => {

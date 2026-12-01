@@ -248,7 +248,7 @@ impl App {
 
                         let mut tasks = vec![self.activity(
                             "重新载入游戏库",
-                            async { connect_and_load().await },
+                            async { load_without_booting().await },
                             Message::GamesLoaded,
                         )];
                         if let Some((cloud_key, cloud_id, cloud_name)) = binding {

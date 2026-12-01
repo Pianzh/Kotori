@@ -20,11 +20,12 @@ pub(in crate::ui) const SAVE_PATH_KINDS: [&str; 3] = ["relative", "windows", "ab
 /// One save location in the editor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SavePathDraft {
-    /// `windows` | `relative` | `absolute`.
+    /// `windows` | `relative` | `absolute` | `root_whitelist`.
     pub kind: String,
     pub path: String,
     /// Comma-separated glob patterns.
     pub exclude: String,
+    pub rules: Vec<crate::config::RootSaveRule>,
 }
 
 /// 「挂载盘号 + 磁盘内相对目录」在界面上的样子（用户 2026-09-25 手填的那两栏）。
@@ -129,6 +130,7 @@ pub(in crate::ui) struct Draft {
     pub(in crate::ui) launch_args_original: String,
     pub(in crate::ui) save_paths: Vec<SavePathDraft>,
     pub(in crate::ui) save_paths_original: Vec<SavePathDraft>,
+    pub(in crate::ui) root_save_editor: crate::ui::root_saves::RootSaveEditor,
     /// 启动方式:直接启动(不走缩放)。它与「自动追踪」**互不相干** ——
     /// 后者说的是"别人启动的那一局也要跟"。
     pub(in crate::ui) direct_launch: bool,
@@ -174,6 +176,7 @@ impl Draft {
             launch_args_original: game.launch_args.join(" "),
             save_paths: game.save_paths.clone(),
             save_paths_original: game.save_paths.clone(),
+            root_save_editor: Default::default(),
             direct_launch: game.direct_launch,
             direct_launch_original: game.direct_launch,
             auto_watch: game.auto_watch,

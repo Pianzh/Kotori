@@ -67,6 +67,8 @@ pub(super) struct GamePatch {
     pub(super) exe_path: Option<PathBuf>,
     pub(super) launch_args: Option<Vec<String>>,
     pub(super) save_paths: Option<Vec<crate::config::SavePath>>,
+    /// Required when replacing a stored root whitelist, including switching to ordinary paths.
+    pub(super) expected_root_rules: Option<Vec<crate::config::RootSaveRule>>,
     #[serde(default, deserialize_with = "double_option")]
     pub(super) wine_prefix: Option<Option<PathBuf>>,
     /// 自动追踪。旧名字 `watch_only` 仍然收得下(见 `GameConfig::auto_watch`)——

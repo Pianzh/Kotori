@@ -7,32 +7,28 @@
 use std::path::{Path, PathBuf};
 
 use super::super::archive::{self, MergePlan};
+use super::super::scratch::ScratchDir;
 use crate::sync::SaveTarget;
 
 /// One operation's scratch directory. Removes itself on drop.
-pub(super) struct Staging {
-    path: PathBuf,
-}
+pub(super) struct Staging(ScratchDir);
 
 impl Staging {
     /// Create a fresh scratch directory under `root`.
     pub(super) fn new(root: &Path) -> Result<Self, String> {
-        let path = root.join(format!("stage-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&path)
-            .map_err(|e| format!("无法创建临时目录 {}: {e}", path.display()))?;
-        Ok(Self { path })
+        Ok(Self(ScratchDir::new(root)?))
     }
 
     /// Where the engine builds this version's artifact (a zip, or a directory
     /// tree for kopia). The engine decides the shape; this only hands it a
     /// fresh empty directory that goes away with the `Staging`.
     pub(super) fn root(&self) -> &Path {
-        &self.path
+        self.0.path()
     }
 
     /// Where the package is unpacked to.
     pub(super) fn unpacked(&self) -> PathBuf {
-        self.path.join("unpacked")
+        self.root().join("unpacked")
     }
 
     /// Lay the files the plan says to take down over the local save directory.
@@ -46,6 +42,14 @@ impl Staging {
         plan: &MergePlan,
     ) -> Result<usize, String> {
         let root = self.unpacked();
+        if targets.iter().any(|target| target.root_rules.is_some()) {
+            for entry in &plan.take {
+                let source = archive::unpacked_file_path(&root, &entry.name())?;
+                if !std::fs::metadata(&source).is_ok_and(|meta| meta.len() == entry.size) {
+                    return Err(format!("云版本缺少完整文件：{}", entry.name()));
+                }
+            }
+        }
         let mut written = 0;
         for entry in &plan.take {
             // 包里有、这台机器没配置的位置：`plan` 已经把这类条目挡在外面了，
@@ -60,10 +64,15 @@ impl Staging {
                 tracing::warn!("包里有一条不安全的路径，跳过: {}", entry.path);
                 continue;
             }
-            let source = root.join(entry.name());
-            let destination = target
-                .local
-                .join(entry.path.split('/').collect::<PathBuf>());
+            let Some(destination) = target.restore_destination(&entry.path)? else {
+                continue;
+            };
+            let source = archive::unpacked_file_path(&root, &entry.name())?;
+            if target.root_rules.is_some() {
+                lay_whitelisted_file(target, entry, &source, &destination)?;
+                written += 1;
+                continue;
+            }
             if let Some(parent) = destination.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("无法创建 {}: {e}", parent.display()))?;
@@ -78,16 +87,52 @@ impl Staging {
     }
 }
 
-impl Drop for Staging {
-    fn drop(&mut self) {
-        // 失败也要删：留在磁盘上的半成品包除了占地方没有别的用。
-        let _ = std::fs::remove_dir_all(&self.path);
+fn lay_whitelisted_file(
+    target: &SaveTarget,
+    entry: &archive::Entry,
+    source: &Path,
+    destination: &Path,
+) -> Result<(), String> {
+    use std::fs;
+
+    let parent = destination.parent().ok_or("存档文件没有父目录")?;
+    crate::sync::root_whitelist::create_directories(parent)?;
+    if target.restore_destination(&entry.path)?.as_deref() != Some(destination) {
+        return Err(format!("存档位置已变化：{}", destination.display()));
     }
+    let temp = parent.join(format!(".kotori-new-{}", uuid::Uuid::new_v4().simple()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|e| format!("无法创建 {}: {e}", temp.display()))?;
+    let written = (|| {
+        let mut source =
+            fs::File::open(source).map_err(|e| format!("无法读取 {}: {e}", source.display()))?;
+        let size = std::io::copy(&mut source, &mut file)
+            .map_err(|e| format!("无法写入 {}: {e}", temp.display()))?;
+        if size != entry.size {
+            return Err(format!("云版本缺少完整文件：{}", entry.name()));
+        }
+        archive::set_mtime(&file, entry.mtime_ms)
+    })();
+    drop(file);
+    let result = written.and_then(|()| {
+        if target.restore_destination(&entry.path)?.as_deref() != Some(destination) {
+            return Err(format!("存档位置已变化：{}", destination.display()));
+        }
+        fs::rename(&temp, destination)
+            .map_err(|e| format!("无法写入 {}: {e}", destination.display()))
+    });
+    if result.is_err() && target.restore_destination(&entry.path).is_ok() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 /// 清掉**上一次**留下的残骸，返回删掉几个。
 ///
-/// [`Staging`] 靠 `Drop` 删自己，而 `Drop` 在**进程被杀、崩溃、断电**时不会跑 ——
+/// [`ScratchDir`] 靠 `Drop` 删自己，而 `Drop` 在**进程被杀、崩溃、断电**时不会跑 ——
 /// `stage-*` 于是会一直躺在工作目录里。Linux 上 `/tmp` 有 systemd-tmpfiles 之类帮忙
 /// 收，但这些目录在**数据目录**下，没有谁管；Windows 上 `%TEMP%` 本身也不像 Linux
 /// 那样自动清理。一个包小的几 MB、大的上百 MB，攒着就是白占磁盘。
@@ -103,21 +148,30 @@ pub(crate) fn sweep_stale(work_dir: &Path) -> usize {
     };
     let mut removed = 0;
     for entry in entries.flatten() {
-        // 只碰我们自己造的那种名字:`stage-` 加 32 位十六进制(`Uuid::simple()`,见
-        // [`Staging::new`])。只看前缀是不够的 —— 这个目录里将来可能还有别的东西,
-        // 而这里删的是**整棵子树**。
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(rest) = name.strip_prefix("stage-") else {
-            continue;
-        };
-        if rest.len() != 32 || !rest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            continue;
-        }
-        if std::fs::remove_dir_all(entry.path()).is_ok() {
+        if is_sync_staging_dir(&entry).unwrap_or(false)
+            && std::fs::remove_dir_all(entry.path()).is_ok()
+        {
             removed += 1;
         }
     }
     removed
+}
+
+/// 暂存使用 `stage-` 加 `Uuid::simple()` 的 32 位十六进制；同名文件和链接不算。
+pub(crate) fn is_sync_staging_dir(entry: &std::fs::DirEntry) -> std::io::Result<bool> {
+    let name = entry.file_name();
+    let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix("stage-")) else {
+        return Ok(false);
+    };
+    if suffix.len() != 32 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    match entry.file_type() {
+        Ok(file_type) => Ok(file_type.is_dir()),
+        // 同步刚完成时，迭代到的目录可能已经被清掉。
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]

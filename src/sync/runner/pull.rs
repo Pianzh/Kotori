@@ -16,17 +16,15 @@ use crate::sync::cloud::identity_match;
 
 /// 一次启动前取回的结果（PLATFORMS.md §6.5）。
 ///
-/// 两分是刻意的：**只有 [`PullResult::Laid`] 表示本机存档真的动过**。
-/// `Refused` 覆盖了"引擎/网络出事"、"防错配闸拦下"、"内容值核对没通过"以及
-/// "云端还没有这一款" —— 最后那一种的 `GameOutcome::ok` 是 `true`（没什么可做不是
-/// 错误），所以**调用方光看 `ok` 分不出"铺了"与"什么都没干"**。而这件事要紧：
-/// 铺过 ⇒ 要写基线（§6.5 第 5 步），没铺 ⇒ 一个字节都不许写。
+/// 只有 [`PullResult::Laid`] 可以更新基线并允许退出上传。
 #[derive(Debug)]
 pub enum PullResult {
     /// 铺完了（本机存档动过）。
     Laid(GameOutcome),
     /// **一个字节都没铺**：原因在 `outcome.error` 里（给人看的那一句）。
     Refused(GameOutcome),
+    /// 版本或包未通过校验，允许重新读取索引，本次尚未写入本机。
+    Unverified(GameOutcome),
 }
 
 impl PullResult {
@@ -39,7 +37,7 @@ impl PullResult {
     #[cfg(all(test, unix))]
     pub fn into_outcome(self) -> GameOutcome {
         match self {
-            Self::Laid(outcome) | Self::Refused(outcome) => outcome,
+            Self::Laid(outcome) | Self::Refused(outcome) | Self::Unverified(outcome) => outcome,
         }
     }
 }
@@ -56,10 +54,7 @@ impl Runner {
     /// 这条是踩过的坑的反面：两台机器给两款不同游戏起的名字撞在一起时，静默铺过去
     /// 就是**静默损坏存档**。
     ///
-    /// ⚠ `expected_digest` 是 §6.5 第 3 步那道**内容值核对**：`Some(d)` 表示"索引说
-    /// 云端最新那一版的内容值是 `d`"，于是包里的 `manifest.digest` 必须**也**是它 ——
-    /// 对不上就是"包被人换了，或者索引在骗人"，这一版绝不铺。闸门在**铺文件之前**：
-    /// 那时清单已经读出来了，本机还一个字节都没动。
+    /// `expected` 是索引授权的版本名和内容值，在落盘前核对远端版本及解包文件。
     pub async fn pull(
         &self,
         game_id: &str,
@@ -67,31 +62,62 @@ impl Runner {
         cloud_key: &str,
         targets: &[crate::sync::SaveTarget],
         local_cloud_id: Option<&str>,
-        expected_digest: Option<&str>,
+        expected: Option<(&str, &str)>,
     ) -> PullResult {
         if let Err(error) = self.ready() {
             return PullResult::Refused(GameOutcome::failed(game_id, name, error.to_string()));
         }
 
-        let stamp = match self.latest_package(cloud_key).await {
-            Ok(Some(stamp)) => stamp,
-            // Nothing has ever been uploaded: not an error, just nothing to do.
-            // ⚠ 但"没铺过"这件事必须如实说出去（所以仍然是 `Refused`）：调用方据此
-            //   决定不写基线、也不立"本次已对上账"的牌子。
-            Ok(None) => {
-                return PullResult::Refused(GameOutcome::from_locations(
+        let stamp = if let Some((stamp, _)) = expected {
+            let versions = match self.version_infos_strict(cloud_key).await {
+                Ok(versions) => versions,
+                Err(error) => {
+                    return PullResult::Refused(GameOutcome::failed(
+                        game_id,
+                        name,
+                        error.to_string(),
+                    ));
+                }
+            };
+            if versions.last().map(|version| version.name.as_str()) != Some(stamp)
+                || versions
+                    .iter()
+                    .filter(|version| version.name == stamp)
+                    .count()
+                    != 1
+            {
+                return PullResult::Unverified(GameOutcome::failed(
                     game_id,
                     name,
-                    targets
-                        .iter()
-                        .map(|target| {
-                            LocationOutcome::new(target, "skipped", "云端还没有这个游戏的存档")
-                        })
-                        .collect(),
+                    "远端最新版本与索引不一致，本机存档一个都没动",
                 ));
             }
-            Err(error) => {
-                return PullResult::Refused(GameOutcome::failed(game_id, name, error.to_string()));
+            stamp.to_owned()
+        } else {
+            match self.latest_package(cloud_key).await {
+                Ok(Some(stamp)) => stamp,
+                // Nothing has ever been uploaded: not an error, just nothing to do.
+                // ⚠ 但"没铺过"这件事必须如实说出去（所以仍然是 `Refused`）：调用方据此
+                //   决定不写基线、也不立"本次已对上账"的牌子。
+                Ok(None) => {
+                    return PullResult::Refused(GameOutcome::from_locations(
+                        game_id,
+                        name,
+                        targets
+                            .iter()
+                            .map(|target| {
+                                LocationOutcome::new(target, "skipped", "云端还没有这个游戏的存档")
+                            })
+                            .collect(),
+                    ));
+                }
+                Err(error) => {
+                    return PullResult::Refused(GameOutcome::failed(
+                        game_id,
+                        name,
+                        error.to_string(),
+                    ));
+                }
             }
         };
 
@@ -115,28 +141,30 @@ impl Runner {
         // 闸门在**铺文件之前**：清单已经读出来了，本机还一个字节都没动。
         if let Some(refusal) = identity_match(local_cloud_id, manifest.identity.as_ref()).refusal()
         {
-            return PullResult::Refused(GameOutcome::failed(
+            let outcome = GameOutcome::failed(
                 game_id,
                 name,
                 format!("{refusal}（云端最新那一版是 {stamp}，这一局照常启动）"),
-            ));
+            );
+            return if expected.is_some() {
+                PullResult::Unverified(outcome)
+            } else {
+                PullResult::Refused(outcome)
+            };
         }
-        // §6.5 第 3 步：包的内容值必须等于索引里那一版的值。对不上就**丢弃 staging**
-        // （`staging` 在这里析构，整个临时目录跟着走）+ 报错，绝不铺。
-        // `expected_digest` 是 `None` 表示这次不核对（老调用方/手动那条路）—— 判定那条
-        // 路永远带着 `Some`，它的 `None`（索引自己也不知道）在第 3 格就变成"要问"了。
-        if let Some(expected) = expected_digest
-            && manifest.digest.as_deref() != Some(expected)
+        let scoped = targets.iter().any(|target| target.root_rules.is_some());
+        let expected_digest = expected.map(|(_, digest)| digest).or(if scoped {
+            manifest.digest.as_deref()
+        } else {
+            None
+        });
+        if let Some(digest) = expected_digest
+            && let Err(error) = archive::verify_unpacked(&staging.unpacked(), &manifest, digest)
         {
-            return PullResult::Refused(GameOutcome::failed(
+            return PullResult::Unverified(GameOutcome::failed(
                 game_id,
                 name,
-                format!(
-                    "云端 {stamp} 那一版的内容值与索引对不上（索引说 {}，包里是 {}）—— \
-                     这一版可能被人换过，本机存档一个都没动",
-                    short_digest(Some(expected)),
-                    short_digest(manifest.digest.as_deref())
-                ),
+                format!("云端 {stamp} 校验失败：{error}，本机存档一个都没动"),
             ));
         }
         let plan = match archive::plan(&manifest, targets, Merge::Newer) {
@@ -149,6 +177,22 @@ impl Runner {
                 ));
             }
         };
+        if scoped && plan.take.is_empty() && plan.kept.is_empty() {
+            return PullResult::Refused(GameOutcome::from_locations(
+                game_id,
+                name,
+                targets
+                    .iter()
+                    .map(|target| {
+                        LocationOutcome::new(
+                            target,
+                            "skipped",
+                            "云版本中没有匹配根目录白名单的文件",
+                        )
+                    })
+                    .collect(),
+            ));
+        }
         if let Err(error) = staging.lay_down(targets, &plan) {
             return PullResult::Refused(GameOutcome::failed(
                 game_id,
@@ -197,17 +241,6 @@ impl Runner {
             .collect();
 
         PullResult::Laid(GameOutcome::from_locations(game_id, name, outcomes))
-    }
-}
-
-/// 一个内容值的头 8 位（给人看的错误里用它）；没有就是"没有"。
-///
-/// ⚠ 用 `get(..8)` 而不是切片下标：桶里的清单是**外部输入**，一个多字节字符卡在第 8 个
-/// 字节上就会让 `&value[..8]` 直接 panic —— 报错的那条路不该能被打断。
-fn short_digest(digest: Option<&str>) -> &str {
-    match digest {
-        Some(value) if !value.is_empty() => value.get(..8).unwrap_or(value),
-        _ => "没有",
     }
 }
 

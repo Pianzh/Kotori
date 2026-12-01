@@ -4,17 +4,18 @@
 //! 本机数据的地方。收集规则在 `gather`，与 kopia 那条路（摆成目录）共用一份。
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use super::digest::digest_of;
-use super::gather::gather;
-use super::{Entry, FORMAT, MANIFEST, Manifest};
+use super::gather::{gather, read_selected};
+use super::{DIRECTORY_FORMAT, Entry, FORMAT, MANIFEST, Manifest};
 use crate::sync::SaveTarget;
 use crate::sync::cloud::PackIdentity;
+use crate::sync::root_scope::RootScope;
 
 /// 打包过程中攒下来的东西：一个包的内容，以及它没能包含谁。
 #[derive(Debug, Clone)]
@@ -23,8 +24,7 @@ pub struct PackReport {
     pub entries: Vec<Entry>,
     /// 这一版包含哪些存档位置（目录在，哪怕空着）。
     pub locations: Vec<String>,
-    /// 本机根本没有的存档位置。报告成 `skipped`，不是错误：一台机器上没装
-    /// 某个位置（只在 Windows 上才有的那个目录）是正常的。
+    /// 本机没有的存档位置。上传时有任一项就拒绝发送。
     pub missing: Vec<String>,
     /// 打包时被排除规则挡下的文件数，只用于日志。
     pub excluded: usize,
@@ -34,6 +34,34 @@ pub struct PackReport {
     /// 打包时文件已经读过一遍，顺手量出来的哈希直接算成它 —— 不必为了这个值
     /// 再读一遍盘，而且写进索引的就是**真的上去了的那一版**。
     pub digest: String,
+}
+
+impl PackReport {
+    /// 发送前确认每个必需的位置都在包里。
+    pub(crate) fn require_complete(&self, targets: &[SaveTarget]) -> Result<(), String> {
+        if let Some(target) = targets
+            .iter()
+            .find(|target| self.missing.contains(&target.key))
+        {
+            if target.root_rules.is_some() {
+                return Err(if self.entries.is_empty() {
+                    "根目录白名单没有匹配的文件，已跳过上传"
+                } else {
+                    "根目录白名单中有必需的文件或目录缺失，已跳过上传"
+                }
+                .into());
+            }
+            return Err(format!(
+                "无法读取存档目录「{}」({})",
+                target.configured,
+                target.local.display()
+            ));
+        }
+        if self.locations.is_empty() {
+            return Err("没有可上传的存档位置".into());
+        }
+        Ok(())
+    }
 }
 
 /// 把 `targets` 里存在的每个存档位置打进 `zip_path`。
@@ -47,15 +75,21 @@ pub fn pack(
     now: chrono::DateTime<chrono::Utc>,
     identity: Option<&PackIdentity>,
 ) -> Result<PackReport, String> {
+    let save_paths = RootScope::from_targets(targets)?;
     let gathered = gather(targets)?;
     // `digest` 先留空：它得看文件的每一个字节，而那些字节正好在这一趟"装进包"里
     // 读过一遍（下面循环），所以两件事共用同一次读盘（§6.6 第 1 步）。
     let mut manifest = Manifest {
-        format: FORMAT,
+        format: if save_paths.is_some() {
+            FORMAT
+        } else {
+            DIRECTORY_FORMAT
+        },
         created: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         locations: gathered.locations,
         identity: identity.cloned(),
         digest: None,
+        save_paths,
         entries: gathered.entries,
     };
     // `(位置内的相对路径, 全文哈希)`：digest 的原料，与包里的内容是同一批字节。
@@ -73,7 +107,7 @@ pub fn pack(
         // 读一遍：同一份字节既写进包，又喂给 digest 的哈希。整份读进内存是刻意的
         // —— 存档文件不大，而这样"写出去的字节"与"哈希覆盖的字节"永远是同一份；
         // 流式读的话两者得靠 `io::copy` 的返回值对齐，多一处出错的机会。
-        let bytes = read_file(absolute)?;
+        let bytes = read_selected(targets, key, absolute, relative)?;
         hashes.push((
             relative.clone(),
             crate::sync::fingerprint::hash_bytes(&bytes),
@@ -113,14 +147,4 @@ pub fn pack(
         excluded: gathered.excluded,
         digest,
     })
-}
-
-/// 整份读一个文件（存档都不大；包与 digest 要的是同一批字节）。
-fn read_file(path: &Path) -> Result<Vec<u8>, String> {
-    let mut file = File::open(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
-    let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(size as usize);
-    file.read_to_end(&mut bytes)
-        .map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
-    Ok(bytes)
 }

@@ -11,12 +11,15 @@ use tokio::sync::{Notify, RwLock};
 use crate::config::{self, Config};
 use crate::scale::{LaunchSpec, PlatformEngine, ScaleEngine, ScaleSession, SessionKind};
 
+mod background_sync;
 mod dispatch;
 mod game_rpc;
 mod game_write;
+mod index_download;
 mod index_refresh;
 mod ipc;
 mod protocol;
+mod root_save_preview;
 // 「游戏分辨率」的自动探测:读窗口那半在 `scale::x11`(只有 unix 有 gamescope),
 // 这里只管把探到的数写回档案。
 #[cfg(unix)]
@@ -28,6 +31,7 @@ mod watch;
 use sync_rpc::{ExitUpload, SyncState};
 
 pub use ipc::ensure_running;
+pub(crate) use ipc::{daemon_lock_released, try_gui_startup_lock};
 
 /// Daemon log file name inside [`config::log_dir`].
 pub const DAEMON_LOG: &str = "daemon.log";
@@ -51,6 +55,7 @@ pub struct Daemon {
     shutdown: Arc<Notify>,
     /// Keyring handle and the last sync result per game.
     sync: Arc<SyncState>,
+    background_sync: Arc<background_sync::BackgroundSync>,
     /// 用户亲手「停止」掉的自动追踪:`game_id` → **那一刻**这个进程名对应的 pid。
     ///
     /// 后台那圈轮询不许把同一次运行再认回来(否则点一次「停止」,两秒后会话自己长
@@ -58,12 +63,8 @@ pub struct Daemon {
     /// 是因为游戏退出到用户重开可能快过一个轮询周期,而"没观察到空档"不该让这一款
     /// 从此不再被追踪。
     ignored_watch: Arc<RwLock<std::collections::HashMap<String, Vec<i32>>>>,
-    /// 最近一次**自动刷新云端索引**失败的原因（`None` = 上一次是好的）。
-    ///
-    /// 用户 2026-09-23 要的："后台失败要让界面知道" —— 「云端存档」页那句"本机缓存 ·
-    /// 09-23 10:15"旁边会带上它，否则用户只能看见一份旧清单而不知道原因。一次成功刷新
-    /// 之后清掉。
-    index_refresh_error: Arc<RwLock<Option<String>>>,
+    /// 所有自动路径共享的严格索引读取，以及本次读取的失败原因。
+    index_download: Arc<tokio::sync::Mutex<index_download::IndexDownload>>,
 }
 
 impl Daemon {
@@ -104,8 +105,9 @@ impl Daemon {
             engine: Arc::new(PlatformEngine::new()),
             shutdown: Arc::new(Notify::new()),
             sync: Arc::new(sync),
+            background_sync: Arc::default(),
             ignored_watch: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            index_refresh_error: Arc::new(RwLock::new(None)),
+            index_download: Arc::default(),
         }
     }
 
@@ -255,8 +257,9 @@ impl Daemon {
             engine: self.engine.clone(),
             shutdown: self.shutdown.clone(),
             sync: self.sync.clone(),
+            background_sync: self.background_sync.clone(),
             ignored_watch: self.ignored_watch.clone(),
-            index_refresh_error: self.index_refresh_error.clone(),
+            index_download: self.index_download.clone(),
         })
     }
 

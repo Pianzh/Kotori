@@ -25,6 +25,7 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub enum Want {
     /// 一个目录(游戏根目录、wine prefix、存档目录)。
     Folder,
+    File,
     /// 一个 Windows 可执行文件。
     Exe,
 }
@@ -40,6 +41,14 @@ pub struct Request {
 }
 
 impl Request {
+    pub fn file(title: impl Into<String>, start: impl Into<Option<PathBuf>>) -> Self {
+        Self {
+            want: Want::File,
+            title: title.into(),
+            start: start.into(),
+        }
+    }
+
     pub fn folder(title: impl Into<String>, start: impl Into<Option<PathBuf>>) -> Self {
         Self {
             want: Want::Folder,
@@ -174,6 +183,7 @@ mod platform {
             }
             match request.want {
                 Want::Folder => dialog.pick_folder(),
+                Want::File => dialog.pick_file(),
                 Want::Exe => dialog.add_filter("Windows 程序", &["exe"]).pick_file(),
             }
         })

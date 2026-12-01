@@ -18,16 +18,13 @@ use std::path::Path;
 pub fn same_file(left: &Path, right: &Path) -> bool {
     let resolve = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let (left, right) = (resolve(left), resolve(right));
-    if left == right {
-        return true;
-    }
     #[cfg(windows)]
     {
-        loose(&left) == loose(&right)
+        left == right || loose(&left) == loose(&right)
     }
     #[cfg(not(windows))]
     {
-        false
+        left == right
     }
 }
 

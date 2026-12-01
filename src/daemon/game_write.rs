@@ -9,6 +9,35 @@ use super::*;
 /// 游戏名的上限（按字符）。名字会变成 id，再变成云端路径的一段 —— 见 `rpc_game_create`。
 const MAX_GAME_NAME_CHARS: usize = 128;
 
+fn validate_root_save_patch(
+    stored: &[crate::config::SavePath],
+    incoming: &[crate::config::SavePath],
+    expected: Option<&[crate::config::RootSaveRule]>,
+) -> Result<(), String> {
+    use crate::config::SavePathKind::RootWhitelist;
+
+    let mut has_root = false;
+    for path in incoming {
+        has_root |= path.root_rules()?.is_some();
+    }
+    if has_root && incoming.len() != 1 {
+        return Err("根目录白名单必须是唯一的存档位置。".into());
+    }
+    let existing = stored.iter().find(|path| path.kind == RootWhitelist);
+    match (existing, expected) {
+        (None, None) => Ok(()),
+        (Some(path), Some(rules))
+            if path.root_rules()? == Some(crate::config::normalize_root_save_rules(rules)?) =>
+        {
+            Ok(())
+        }
+        _ => Err(
+            "当前根目录白名单已变化，或客户端不支持编辑白名单。请用新版客户端重新打开游戏设置。"
+                .into(),
+        ),
+    }
+}
+
 impl Daemon {
     /// Create a library entry from explicit user input (the manual add path —
     /// no scanning heuristics involved).
@@ -147,6 +176,11 @@ impl Daemon {
                     .cloned()
                     .ok_or_else(|| format!("配置中找不到游戏: {id}"))?;
                 let mut candidate = snapshot;
+                validate_root_save_patch(
+                    &candidate.save_paths,
+                    save_paths,
+                    patch.expected_root_rules.as_deref(),
+                )?;
                 candidate.reconcile_save_paths(save_paths);
                 if let Some(dir) = &patch.game_dir {
                     candidate.game_dir = dir.clone();
@@ -158,18 +192,36 @@ impl Daemon {
                 // 那一次会拿旧引用去解析存档位置。
                 if let Some(mount) = &patch.game_dir_mount {
                     candidate.game_dir_mount = mount.clone();
+                    if mount.is_some() {
+                        candidate.game_dir.clear();
+                    }
+                }
+                // 无单独的游戏目录时，存档位置以这次更新的 exe 所在目录为准。
+                if let Some(exe) = &patch.exe_path {
+                    candidate.exe_path = exe.clone();
+                    candidate.exe_mount = None;
                 }
                 if let Some(mount) = &patch.exe_mount {
                     candidate.exe_mount = mount.clone();
+                    if mount.is_some() {
+                        candidate.exe_path.clear();
+                    }
                 }
-                let (root, _) = crate::wine::SaveRoot::for_platform(&candidate, config);
                 // 有挂载引用时按它解析：盘没挂载就明确报错，而不是用一个假目录骗过验证。
                 let game_dir = candidate.resolved_game_dir()?;
-                for save in save_paths {
-                    if save.mount.is_some() {
-                        continue;
+                if let [save] = save_paths.as_slice()
+                    && let Some(rules) = save.root_rules()?
+                {
+                    for rule in rules {
+                        crate::sync::root_whitelist::check_root_save_rule_path(&game_dir, &rule)?;
                     }
-                    crate::wine::resolve_save_path(&root, &game_dir, save)?;
+                } else {
+                    let (root, _) = crate::wine::SaveRoot::for_platform(&candidate, config);
+                    for save in save_paths {
+                        if save.mount.is_none() {
+                            crate::wine::resolve_save_path(&root, &game_dir, save)?;
+                        }
+                    }
                 }
             }
 

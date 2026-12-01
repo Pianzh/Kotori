@@ -13,6 +13,31 @@ pub(super) fn push_sync(ui: &mut Ui) {
 
     // ── 可编辑的一半 ──
     push_bool(f.get_enabled(), form.enabled, |v| f.set_enabled(v));
+    push_bool(
+        f.get_background_auto_sync(),
+        app.background_auto_sync.unwrap_or(true),
+        |v| f.set_background_auto_sync(v),
+    );
+    push_bool(
+        f.get_background_toggle_available(),
+        app.background_auto_sync.is_some()
+            && !app.background_setting_pending
+            && !app.daemon_paused
+            && app.daemon_connected == Some(true),
+        |v| f.set_background_toggle_available(v),
+    );
+    push_str(
+        f.get_background_setting_error(),
+        app.background_setting_error.as_deref().unwrap_or_default(),
+        |v| f.set_background_setting_error(v),
+    );
+    // 每次打开 GUI 只展示第一条非空汇总；详情仍使用最新轮询状态。
+    if f.get_background_notice().is_empty() {
+        let summary = app.background_sync_status.summary();
+        if !summary.is_empty() {
+            f.set_background_notice(summary.into());
+        }
+    }
     push_str(f.get_bucket(), &form.bucket, |v| f.set_bucket(v));
     push_str(f.get_prefix(), &form.prefix, |v| f.set_prefix(v));
     push_str(f.get_endpoint(), &form.endpoint, |v| f.set_endpoint(v));

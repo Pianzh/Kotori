@@ -32,15 +32,23 @@ pub(super) fn index_snapshot_args(slot: &str, source: &str) -> Vec<String> {
 /// 每个槽位**最新**的那条索引快照：`(slot, 快照 id)`。
 ///
 /// 与 [`identity_snapshots`] 同一套做法：快照不可变，所以"当前值"= 时间最新的那一条。
-pub(super) fn index_snapshots(text: &str) -> Result<Vec<(String, String)>, String> {
+pub(super) fn index_snapshots(bytes: &[u8], strict: bool) -> Result<Vec<(String, String)>, String> {
     let all: Vec<Snapshot> =
-        serde_json::from_str(text).map_err(|e| format!("读不懂 kopia 的快照列表: {e}"))?;
+        serde_json::from_slice(bytes).map_err(|e| format!("读不懂 kopia 的快照列表: {e}"))?;
     let mut newest: BTreeMap<String, Snapshot> = BTreeMap::new();
     for snapshot in all {
         if snapshot.tag("kind") != Some(KIND_INDEX) {
             continue;
         }
-        let Some(slot) = snapshot.tag("index") else {
+        let slot = snapshot.tag("index");
+        if strict
+            && (slot.is_none_or(str::is_empty)
+                || snapshot.id.is_empty()
+                || chrono::DateTime::parse_from_rfc3339(&snapshot.start_time).is_err())
+        {
+            return Err("kopia 索引快照缺少槽位、快照 ID 或有效起始时间".to_string());
+        }
+        let Some(slot) = slot else {
             continue;
         };
         match newest.get(slot) {

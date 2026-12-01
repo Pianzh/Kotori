@@ -77,7 +77,11 @@ impl App {
                     let Some(draft) = self.draft.as_ref() else {
                         return Task::none();
                     };
-                    if draft.save_paths.get(index).is_none() {
+                    if draft
+                        .save_paths
+                        .get(index)
+                        .is_none_or(|entry| entry.kind == "root_whitelist")
+                    {
                         return Task::none();
                     }
                     let (kind, text) =

@@ -12,11 +12,12 @@
 use std::path::Path;
 
 use super::digest::digest_of;
-use super::gather::gather;
+use super::gather::{gather, read_selected};
 use super::pack::PackReport;
-use super::{FORMAT, MANIFEST, Manifest};
+use super::{DIRECTORY_FORMAT, FORMAT, MANIFEST, Manifest};
 use crate::sync::SaveTarget;
 use crate::sync::cloud::PackIdentity;
+use crate::sync::root_scope::RootScope;
 
 /// 把 `targets` 里存在的每个存档位置摆进 `dir`，并在 `dir` 根写一份清单。
 ///
@@ -29,14 +30,20 @@ pub fn materialize(
     now: chrono::DateTime<chrono::Utc>,
     identity: Option<&PackIdentity>,
 ) -> Result<PackReport, String> {
+    let save_paths = RootScope::from_targets(targets)?;
     let gathered = gather(targets)?;
     // `digest` 先留空：真值在下面"复制时顺手算"里填进去 —— 每个文件只读一遍。
     let mut manifest = Manifest {
-        format: FORMAT,
+        format: if save_paths.is_some() {
+            FORMAT
+        } else {
+            DIRECTORY_FORMAT
+        },
         created: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         locations: gathered.locations,
         identity: identity.cloned(),
         digest: None,
+        save_paths,
         entries: gathered.entries,
     };
     // `(位置内的相对路径, 全文哈希)`：与摆出来的那些文件是同一批字节。
@@ -52,8 +59,7 @@ pub fn materialize(
         }
         // 读一遍：同一份字节既摆在目录里，又喂给 digest 的哈希。整份读进内存是
         // 刻意的 —— 存档文件不大，而这样"写出去的字节"与"哈希覆盖的字节"是同一份。
-        let bytes = std::fs::read(absolute)
-            .map_err(|e| format!("读取 {} 失败: {e}", absolute.display()))?;
+        let bytes = read_selected(targets, key, absolute, relative)?;
         hashes.push((
             relative.clone(),
             crate::sync::fingerprint::hash_bytes(&bytes),

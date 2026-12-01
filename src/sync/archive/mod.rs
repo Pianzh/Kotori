@@ -20,11 +20,12 @@
 //! 类型与常量留在本文件。
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::sync::cloud::PackIdentity;
+use crate::sync::root_scope::RootScope;
 
 // ⚠ 这一行是 `archive` 的**对外接口**（PLATFORMS.md §6.1 的那两个值 + 纯函数版
 // 算法）。眼下只有打包与测试在用它，而调用它的那些步骤（判定、启动前的核对、横幅）
@@ -37,12 +38,15 @@ mod pack;
 #[cfg(test)]
 mod tests;
 mod unpack;
+mod verify;
 
+pub(crate) use digest::backup_digest;
 #[allow(unused_imports)]
 pub use digest::{DIGEST_HEX_LEN, digest_of, file_hashes, local_digest, local_mtime_ms};
 pub use materialize::materialize;
 pub use pack::{PackReport, pack};
 pub use unpack::{MergePlan, extract, plan, read_dir_manifest};
+pub(crate) use verify::{FileHashes, unpacked_file_path, verify_unpacked};
 
 /// 包根那份清单的文件名。
 pub const MANIFEST: &str = "kotori-manifest.json";
@@ -52,7 +56,8 @@ pub const MANIFEST: &str = "kotori-manifest.json";
 /// 3 = 清单里多了 `digest`（这一版的内容值，见 [`digest`] 与 PLATFORMS.md §6.1(e)）。
 /// 读到一个比自己新的格式就**当场拒绝**（见 `unpack`）：宁可说"这个包我读不了"，
 /// 也不要按老规矩去猜新字段的意思。
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
+const DIRECTORY_FORMAT: u32 = 3;
 
 /// How a transfer treats a file that already exists at the destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +95,9 @@ pub struct Manifest {
     /// （判定表第 3 格），绝不拿 `size` + `mtime_ms` 猜一个出来。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
+    /// Root-whitelist versions require format 4 so older clients refuse to restore them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_paths: Option<RootScope>,
     pub entries: Vec<Entry>,
 }
 
@@ -140,7 +148,7 @@ pub(super) fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
 }
 
 /// 把毫秒时间戳盖回一个刚解包出来的文件。
-pub(super) fn set_mtime(file: &std::fs::File, ms: i64) -> Result<(), String> {
+pub(crate) fn set_mtime(file: &std::fs::File, ms: i64) -> Result<(), String> {
     if ms <= 0 {
         return Ok(());
     }
@@ -180,6 +188,7 @@ pub(super) fn safe_rel(path: &str) -> bool {
         && path
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..")
+        && (!cfg!(windows) || crate::config::valid_root_file_path(path))
 }
 
 /// 第一段是不是盘符（`C:` / `d:`）。
@@ -189,11 +198,6 @@ pub(super) fn safe_rel(path: &str) -> bool {
 fn has_drive_prefix(path: &str) -> bool {
     let mut chars = path.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic()) && chars.next() == Some(':')
-}
-
-/// 把包内的 `/` 分隔路径转成本机路径。
-pub(super) fn to_local_path(path: &str) -> PathBuf {
-    path.split('/').collect()
 }
 
 /// 包内"存档位置的 key"必须是**单段**、而且只用我们自己产出的字符

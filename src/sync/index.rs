@@ -22,12 +22,14 @@
 use serde::{Deserialize, Serialize};
 
 use super::cloud::{GameIdentity, MachineIdentity};
+use super::root_scope::RootScope;
 
 /// 索引的格式版本。**不认识就当读不懂**，绝不猜（索引只是加速，猜错会认错游戏）。
 ///
 /// 2 = 每条多了 `latest_digest`（最近一版的**内容值**，见 PLATFORMS.md §6.1(d)）。
 /// 老索引没有这个字段：读得进来，`latest_digest` 是 `None`（= "还不知道"）。
-pub const INDEX_FORMAT: u32 = 2;
+pub const INDEX_FORMAT: u32 = 3;
+const DIRECTORY_INDEX_FORMAT: u32 = 2;
 /// 合并快照的文件名（rclone 是桶里那个对象名；kopia 是快照里那个文件名）。
 pub const INDEX_FILE: &str = "kotori-index.json";
 /// 增量放的目录名（rclone 是 `index/log/`；kopia 是索引快照的 `index` 标签前缀）。
@@ -62,6 +64,8 @@ pub struct IndexGame {
     /// 去问用户，绝不许拿 `size` 或时间戳猜一个出来。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_paths: Option<RootScope>,
     /// 最近一版多大（字节；不知道就是 0）。
     #[serde(default)]
     pub size: u64,
@@ -85,6 +89,7 @@ impl IndexGame {
             versions: 0,
             latest: None,
             latest_digest: None,
+            save_paths: None,
             size: 0,
             gone: false,
             updated: now(),
@@ -109,6 +114,7 @@ impl IndexGame {
     pub fn set_summary(&mut self, versions: usize, latest: Option<String>, size: u64) {
         if self.latest != latest {
             self.latest_digest = None;
+            self.save_paths = None;
         }
         self.versions = versions;
         self.latest = latest;
@@ -120,6 +126,18 @@ impl IndexGame {
     pub fn set_digest(&mut self, digest: Option<String>) {
         self.latest_digest = digest;
         self.touch();
+    }
+
+    fn fill_version_metadata(&mut self, other: &Self) {
+        if self.latest != other.latest {
+            return;
+        }
+        if self.latest_digest.is_none() {
+            self.latest_digest.clone_from(&other.latest_digest);
+        }
+        if self.save_paths.is_none() && self.latest_digest == other.latest_digest {
+            self.save_paths.clone_from(&other.save_paths);
+        }
     }
 
     fn touch(&mut self) {
@@ -149,9 +167,8 @@ impl Default for CloudIndex {
 impl CloudIndex {
     /// 这份索引的格式我们认不认识。
     ///
-    /// 桶是**外部输入**：未来版本写下的索引不该被这一版按"当前字段"解释。三条读取
-    /// 路径（rclone、kopia、本地缓存）都要过这一关 —— 认不出就当它没有，让深扫重写
-    /// 一份（BUG-25）。写入路径不用问：自己写的就是自己认的格式。
+    /// 桶是**外部输入**：未来版本写下的索引不该被这一版按"当前字段"解释。
+    /// 严格读取会报错；浏览和深扫可以忽略无法识别的索引，保留重建入口（BUG-25）。
     ///
     /// ⚠ 但**自己的老格式必须认**（格式 1 = 还没有 `latest_digest` 的那一版，读进来
     /// 就是 `None`）。不认它的后果不是"安全"，而是：升级后的第一次启动读不到任何
@@ -160,11 +177,13 @@ impl CloudIndex {
     /// （`> INDEX_FORMAT`）照旧拒绝。
     pub fn is_supported(&self) -> bool {
         (1..=INDEX_FORMAT).contains(&self.format)
+            && (self.format == INDEX_FORMAT
+                || self.games.iter().all(|game| game.save_paths.is_none()))
     }
 
     pub fn new() -> Self {
         Self {
-            format: INDEX_FORMAT,
+            format: DIRECTORY_INDEX_FORMAT,
             updated: now(),
             merged: Vec::new(),
             games: Vec::new(),
@@ -173,9 +192,17 @@ impl CloudIndex {
 
     /// 一份**增量**：只装着这台机器这次要说的那几条，`merged` 空着（它还没有并过任何人）。
     pub fn delta(games: Vec<IndexGame>) -> Self {
-        Self {
+        let mut delta = Self {
             games,
             ..Self::new()
+        };
+        delta.refresh_format();
+        delta
+    }
+
+    pub(crate) fn refresh_format(&mut self) {
+        if self.games.iter().any(|game| game.save_paths.is_some()) {
+            self.format = INDEX_FORMAT;
         }
     }
 
@@ -196,6 +223,7 @@ impl CloudIndex {
                 for machine in &game.identity.machines {
                     known.identity.merge_machine(machine.clone());
                 }
+                known.fill_version_metadata(&game);
             }
             Some(known) => {
                 let mut incoming = game;
@@ -209,13 +237,12 @@ impl CloudIndex {
                 // `from_identity` 造出来（`latest_digest: None`），而它的 `updated` 是"现在"。
                 // 不在这里继承，**一次深扫就能把全库的内容值抹成"不知道"**，下一轮启动前
                 // 的判定于是退化成 Ask（或者整读一遍存档重算）—— 而用户只是点了一下深扫。
-                if incoming.latest_digest.is_none() && incoming.latest == known.latest {
-                    incoming.latest_digest = known.latest_digest.clone();
-                }
+                incoming.fill_version_metadata(known);
                 *known = incoming;
             }
             None => self.games.push(game),
         }
+        self.refresh_format();
     }
 
     /// 把若干份增量并进来（**调用方负责先滤掉 `merged` 里已经记过的**）。

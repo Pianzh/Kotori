@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use super::save_key;
-use crate::config::{Config, GameConfig};
+use crate::config::{Config, GameConfig, RootSaveRule, SavePathKind};
 
 /// One configured save location, resolved to a real directory on this machine.
 ///
@@ -24,6 +24,27 @@ pub struct SaveTarget {
     pub local: PathBuf,
     /// Glob patterns rclone must skip.
     pub exclude: Vec<String>,
+    /// Files that may be read from or restored into the game root.
+    pub root_rules: Option<Vec<RootSaveRule>>,
+}
+
+impl SaveTarget {
+    pub(crate) fn includes_root_file(&self, relative: &str) -> bool {
+        self.root_rules.as_ref().is_some_and(|rules| {
+            crate::config::valid_root_file_path(relative)
+                && rules.iter().any(|rule| rule.matches_file(relative))
+        })
+    }
+
+    pub(crate) fn restore_destination(&self, relative: &str) -> Result<Option<PathBuf>, String> {
+        if self.root_rules.is_some() {
+            if !self.includes_root_file(relative) {
+                return Ok(None);
+            }
+            return super::root_whitelist::checked_file(&self.local, relative).map(Some);
+        }
+        Ok(Some(self.local.join(relative)))
+    }
 }
 
 /// Resolve every save location of a game into a local directory.
@@ -32,11 +53,19 @@ pub struct SaveTarget {
 /// cannot be resolved, or that resolves to the filesystem root (which would
 /// mean "upload the whole disk"), aborts the whole game.
 pub fn targets(game: &GameConfig, config: &Config) -> Result<Vec<SaveTarget>, String> {
-    let (root, _) = crate::wine::SaveRoot::for_platform(game, config);
-    let game_dir = if game
+    let has_whitelist = game
         .save_paths
         .iter()
-        .any(|s| s.kind == crate::config::SavePathKind::Relative)
+        .any(|s| s.kind == SavePathKind::RootWhitelist);
+    if has_whitelist && game.save_paths.len() != 1 {
+        return Err("根目录白名单模式只能有一个存档位置".into());
+    }
+    let (root, _) = crate::wine::SaveRoot::for_platform(game, config);
+    let game_dir = if has_whitelist
+        || game
+            .save_paths
+            .iter()
+            .any(|s| s.kind == SavePathKind::Relative)
     {
         game.resolved_game_dir()?
     } else {
@@ -61,6 +90,7 @@ pub fn targets(game: &GameConfig, config: &Config) -> Result<Vec<SaveTarget>, St
             configured: save.path.clone(),
             local,
             exclude: save.exclude.clone(),
+            root_rules: save.root_rules()?,
         });
     }
 

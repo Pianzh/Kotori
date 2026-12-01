@@ -333,3 +333,100 @@ fn a_first_sync_with_different_content_asks() {
 
 /// 逐格细则（§6.4 的内容核对、第 9~12 格、以及规格没覆盖的那一格）。
 mod rows;
+#[test]
+fn root_whitelist_compares_scope_even_when_every_file_and_mtime_matches() {
+    use crate::config::RootSaveRule::File;
+    use crate::sync::root_scope::RootScope;
+
+    let rule = |path: &str| File { path: path.into() };
+    let original = RootScope::new(&[rule("slot"), rule("removed")]).unwrap();
+    let reordered = RootScope::new(&[rule("removed"), rule("slot")]).unwrap();
+    let narrow = RootScope::new(&[rule("slot")]).unwrap();
+    let expanded = RootScope::new(&[rule("slot"), rule("removed"), rule("extra")]).unwrap();
+    let divergent = RootScope::new(&[rule("slot"), rule("different")]).unwrap();
+    let old = Baseline::new("old", "same", i64::MAX).with_scope(Some(original.clone()));
+    let check = |local: &RootScope, digest: Option<&str>, remote: &RootScope| {
+        decide_scoped(
+            &LocalState {
+                digest,
+                mtime_ms: 0,
+            },
+            Some(local),
+            Some(&old),
+            &CloudState::Known {
+                stamp: "new",
+                digest: Some("same"),
+            },
+            Some(remote),
+        )
+    };
+
+    assert_eq!(
+        check(&reordered, Some("same"), &original),
+        Decision::Nothing
+    );
+    assert_eq!(check(&narrow, None, &original), Decision::UploadLater);
+    assert_eq!(
+        check(&original, None, &narrow),
+        Decision::Confirm {
+            stamp: "new".into()
+        }
+    );
+    assert_eq!(
+        check(&original, Some("same"), &narrow),
+        Decision::Pull {
+            stamp: "new".into()
+        }
+    );
+    assert_eq!(
+        check(&original, Some("edited removed file"), &narrow),
+        Decision::Ask {
+            kind: ConflictKind::BothChanged
+        }
+    );
+    assert_eq!(
+        check(&narrow, Some("same"), &divergent),
+        Decision::Ask {
+            kind: ConflictKind::BothChanged
+        }
+    );
+    assert!(matches!(
+        check(&original, Some("same"), &expanded),
+        Decision::NoSync { .. }
+    ));
+    assert!(matches!(
+        check(&narrow, Some("same"), &narrow),
+        Decision::AdoptBaseline { .. }
+    ));
+}
+
+#[test]
+fn a_version_without_scope_cannot_authorize_a_root_pull() {
+    use crate::config::RootSaveRule::File;
+    let scope = crate::sync::root_scope::RootScope::new(&[File {
+        path: "slot".into(),
+    }])
+    .unwrap();
+    let local = LocalState {
+        digest: Some("same"),
+        mtime_ms: 0,
+    };
+    let cloud = CloudState::Known {
+        stamp: "old",
+        digest: Some("same"),
+    };
+    assert!(matches!(
+        decide_scoped(&local, Some(&scope), None, &cloud, None),
+        Decision::NoSync { .. }
+    ));
+    let pre_switch = Baseline::new("old", "same", 0);
+    assert_eq!(
+        decide_scoped(&local, Some(&scope), Some(&pre_switch), &cloud, None),
+        Decision::UploadLater
+    );
+    let scoped = pre_switch.with_scope(Some(scope.clone()));
+    assert!(matches!(
+        decide_scoped(&local, Some(&scope), Some(&scoped), &cloud, None),
+        Decision::NoSync { .. }
+    ));
+}

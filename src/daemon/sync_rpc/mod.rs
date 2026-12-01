@@ -258,6 +258,7 @@ pub struct SyncRecord {
 #[serde(deny_unknown_fields)]
 pub(super) struct SettingsPatch {
     enabled: Option<bool>,
+    background_auto_sync: Option<bool>,
     engine: Option<SyncEngine>,
     endpoint: Option<String>,
     bucket: Option<String>,
@@ -312,6 +313,16 @@ impl Daemon {
         &self,
         patch: SettingsPatch,
     ) -> Result<Value, String> {
+        let touches_target = patch.enabled.is_some()
+            || patch.engine.is_some()
+            || patch.endpoint.is_some()
+            || patch.bucket.is_some()
+            || patch.prefix.is_some();
+        let background_only = patch.background_auto_sync.is_some()
+            && !touches_target
+            && patch.keep_versions.is_none()
+            && patch.rclone_binary.is_none()
+            && patch.kopia_binary.is_none();
         let value = self
             .mutate_config(|config| {
                 let mut candidate = config.sync.clone();
@@ -319,6 +330,9 @@ impl Daemon {
 
                 if let Some(enabled) = patch.enabled {
                     candidate.enabled = enabled;
+                }
+                if let Some(enabled) = patch.background_auto_sync {
+                    candidate.background_auto_sync = enabled;
                 }
                 if let Some(engine) = patch.engine {
                     candidate.engine = engine;
@@ -347,7 +361,8 @@ impl Daemon {
                     candidate.kopia_binary = value.trim().to_string();
                 }
 
-                if candidate.enabled {
+                // 自动后台同步是独立设置；旧配置的云目标无效也可以关掉它。
+                if candidate.enabled && !background_only {
                     sync::validate(&candidate).map_err(|e| e.to_string())?;
                 }
 
@@ -369,11 +384,6 @@ impl Daemon {
             .await?;
         // 存下来了才算数：顺手把本机那份索引缓存刷一次（后台，见那个方法上的说明）。
         // 只有碰到"云目标是哪一个"的那几个字段才值得刷 —— 改保留版本数不影响缓存。
-        let touches_target = patch.enabled.is_some()
-            || patch.engine.is_some()
-            || patch.endpoint.is_some()
-            || patch.bucket.is_some()
-            || patch.prefix.is_some();
         self.refresh_index_after_settings(touches_target);
         Ok(value)
     }
@@ -478,6 +488,7 @@ fn clean_prefix(value: &str) -> Result<String, String> {
 }
 
 mod actions;
+mod background;
 mod banner;
 mod credentials;
 mod delete;
@@ -488,8 +499,10 @@ mod launch_cloud;
 mod launch_report;
 mod launch_sync;
 mod matching;
+mod observation;
 mod pairing;
 mod rows;
+mod scope;
 mod selfcheck;
 mod status;
 #[cfg(test)]

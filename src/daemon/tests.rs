@@ -367,6 +367,10 @@ async fn status_reports_no_sessions_initially() {
         .await;
     let value: Value = serde_json::from_str(&reply.body).unwrap();
     assert_eq!(value["result"]["running"], true);
+    assert_eq!(
+        value["result"]["protocol_revision"],
+        crate::rpc::PROTOCOL_REVISION
+    );
     assert_eq!(value["result"]["sessions"].as_array().unwrap().len(), 0);
 }
 

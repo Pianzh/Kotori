@@ -34,6 +34,7 @@ fn a_picked_path_lands_on_its_own_field_and_asks_where_the_disk_is() {
         kind: "relative".into(),
         path: "savedata".into(),
         exclude: String::new(),
+        rules: vec![],
     }];
     app.draft.as_mut().unwrap().game_dir = "/games/other".into();
     app.apply_picked_path(

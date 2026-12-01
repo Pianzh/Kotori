@@ -169,10 +169,71 @@ fn as_str_matches_what_serde_writes() {
         SavePathKind::Windows,
         SavePathKind::Relative,
         SavePathKind::Absolute,
+        SavePathKind::RootWhitelist,
     ] {
         let written = serde_json::to_value(kind).unwrap();
         assert_eq!(written, serde_json::Value::from(kind.as_str()), "{kind:?}");
     }
+}
+
+#[test]
+fn root_whitelist_round_trips_and_normalizes_without_changing_old_entries() {
+    let save: SavePath = toml::from_str(
+        r#"
+        kind = "root_whitelist"
+        path = "."
+        rules = [
+            { kind = "numbered", path = 'saves\slot{数字}.bin' },
+            { kind = "file", path = "./settings.ini" },
+            { kind = "file", path = "settings.ini" },
+        ]
+    "#,
+    )
+    .unwrap();
+    assert_eq!(save.kind, SavePathKind::RootWhitelist);
+    assert_eq!(save.rules.len(), 2);
+    assert_eq!(save.rules[0].path(), "settings.ini");
+    assert_eq!(save.rules[1].path(), "saves/slot{数字}.bin");
+    assert_eq!(
+        toml::from_str::<SavePath>(&toml::to_string(&save).unwrap()).unwrap(),
+        save
+    );
+    let old: SavePath =
+        serde_json::from_str(r#"{"kind":"relative","path":".","exclude":["*.log"]}"#).unwrap();
+    assert_eq!(old.root_rules().unwrap(), None);
+    assert_eq!(old.exclude, ["*.log"]);
+}
+
+#[test]
+fn root_whitelist_rejects_whole_root_and_invalid_paths() {
+    for path in [
+        "",
+        ".",
+        "./.",
+        "/saves",
+        "\\\\server\\saves",
+        "data/../saves",
+        "data/C:save",
+        "C:/saves",
+        "saves\\..\\escape",
+        "saves/.. /escape",
+        "saves/con.txt",
+    ] {
+        let rule = RootSaveRule::Folder { path: path.into() };
+        assert!(normalize_root_save_rules(&[rule]).is_err(), "{path}");
+    }
+    for path in ["save.bin", "{数字}/save.bin", "save{数字}{数字}.bin"] {
+        let rule = RootSaveRule::Numbered { path: path.into() };
+        assert!(normalize_root_save_rules(&[rule]).is_err(), "{path}");
+    }
+    assert!(SavePath::root_whitelist(vec![]).is_err());
+    assert!(serde_json::from_str::<SavePath>(r#"{"kind":"root_whitelist","path":"."}"#).is_err());
+    assert!(
+        serde_json::from_str::<SavePath>(
+            r#"{"kind":"root_whitelist","path":"wrong","rules":[{"kind":"file","path":"save"}]}"#
+        )
+        .is_err()
+    );
 }
 
 fn temp_path(tag: &str) -> PathBuf {

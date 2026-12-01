@@ -33,6 +33,7 @@ pub use environment::{ConfigSource, WineStatus};
 pub use game::{SavePathDraft, UiGame};
 pub use picker::ProcessRow;
 pub use session::SessionInfo;
+pub(super) use sync::BackgroundSyncStatus;
 pub use sync::{SyncGameRow, SyncStatus};
 
 pub(super) use activity::{Activity, took_label};
@@ -63,5 +64,7 @@ pub(super) use game::{AUTOSAVE_DEBOUNCE, Draft, MountRef, SAVE_PATH_KINDS, SaveA
 pub(crate) use game::SaveScope;
 pub(super) use picker::ProcessPicker;
 pub(super) use session::{MAX_AUTO_RETRIES, STATUS_POLL};
-pub(super) use sync::{CredentialStore, SyncAskCloud, SyncForm, engine_switched_note};
+pub(super) use sync::{
+    CredentialStore, SyncAskCloud, SyncForm, background_auto_sync_patch, engine_switched_note,
+};
 pub(super) use versions::VersionsState;

@@ -24,6 +24,11 @@ impl App {
         match message {
             Message::SyncStatusLoaded(result) => match *result {
                 Ok(status) => {
+                    if let Some(id) = self.selected.as_deref()
+                        && let Some(row) = status.games.iter().find(|row| row.id == id)
+                    {
+                        self.detail_sync_row = Some(Ok(row.clone()));
+                    }
                     self.sync_form.apply(&status, &status.settings);
                     self.sync_status = Some(status);
                     Task::none()

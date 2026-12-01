@@ -153,6 +153,7 @@ pub(super) fn install_callbacks(window: &AppWindow) {
     // 「路径」与「存档位置」两组各自的保存按钮（这两组不自动保存）。
     window.on_save_paths(|| dispatch(Message::SaveGroup(SaveScope::Paths)));
     window.on_save_saves(|| dispatch(Message::SaveGroup(SaveScope::Saves)));
+    crate::ui::root_saves::wire(window);
     window.on_launch_args_changed(|text| dispatch(Message::LaunchArgsChanged(one_line(&text))));
     window
         .on_gamescope_args_changed(|text| dispatch(Message::GamescopeArgsChanged(one_line(&text))));
@@ -235,6 +236,9 @@ pub(super) fn install_callbacks(window: &AppWindow) {
     // ── 云同步 ────────────────────────────────────────────────────────────
     let sync_form = window.global::<SyncBoard>();
     sync_form.on_enabled_toggled(|value| dispatch(Message::SyncToggleEnabled(value)));
+    sync_form.on_background_auto_sync_toggled(|value| {
+        dispatch(Message::BackgroundAutoSyncToggled(value))
+    });
     sync_form.on_engine_selected(|engine| {
         dispatch(Message::SyncEngineSelected(engine.to_string()));
     });

@@ -3,24 +3,22 @@
 //! 从 `sync.rs` / `sync_exit_upload.rs` 拆出来的第三块（它们各自管"上传"与"为什么
 //! 没上传"，这一块管**启动前**）：那条路上有两件只有端到端才验得出来的事 ——
 //!
-//! 1. **决定覆盖之后、落盘之前要重读一次云端索引**（§6.5 第 1 步）：第二次读到的索引
-//!    不再是"该覆盖" ⇒ 本机**一个字节都不许动**；
-//! 2. **包的内容值必须等于索引里那一版的值**（§6.5 第 3 步）：对不上就是包被人换了，
-//!    或者索引在骗人 ⇒ 丢弃 staging、报错，**绝不铺**。
+//! 1. 复用一分钟内的严格索引时，远端版本不一致会触发强刷和重判，本机存档保持原样。
+//! 2. 取回后按实际解包字节计算摘要。摘要不符时拒绝落盘并强刷索引。
 //!
-//! 两件都靠"把桶里那份索引改掉"来构造 —— 假 rclone 的桶就是磁盘上一个目录，所以
-//! 这种"云端被人动了手脚"的场景可以真的造出来，而不是靠桩返回一个假响应。
+//! 假 rclone 的桶位于磁盘上，测试直接修改远端索引、版本列表和 ZIP 内容。
 //!
 //! 第三条是**观测会话**（游戏不是 kotori 启动的）那条路的边界：它也"对账"，但只判定、
 //! 绝不取回、**绝不读正在跑的存档** —— 于是 `Confirm` 那一格不立牌子。
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::json;
 
 use crate::fixture::Fixture;
-use crate::helpers::{cloud_packages, wait_until};
+use crate::helpers::{cloud_packages, rclone_calls, wait_until, write_script};
 
 /// 建一款游戏：回传 **id、存档目录、exe**。
 ///
@@ -28,10 +26,19 @@ use crate::helpers::{cloud_packages, wait_until};
 /// 硬写过一次就红了一轮 —— 断言拿着一个不存在的 id，看不出是"没建档成功"还是"找错了
 /// 那一款"。
 fn make_game(fixture: &Fixture, name: &str, exe_body: &[u8]) -> (String, PathBuf, PathBuf) {
+    make_game_with_exe(fixture, name, "game.exe", exe_body)
+}
+
+pub(crate) fn make_game_with_exe(
+    fixture: &Fixture,
+    name: &str,
+    exe_name: &str,
+    exe_body: &[u8],
+) -> (String, PathBuf, PathBuf) {
     let game_dir = fixture.dir.join(name);
     let saves = game_dir.join("savedata");
     std::fs::create_dir_all(&saves).unwrap();
-    let exe = game_dir.join("game.exe");
+    let exe = game_dir.join(exe_name);
     std::fs::write(&exe, exe_body).unwrap();
 
     let response = fixture.rpc(
@@ -87,7 +94,7 @@ fn tamper_index(remote: &Path, cloud_key: &str, edit: impl FnOnce(&mut serde_jso
 }
 
 /// 本机这个存档文件的**字节 + 修改时间** —— "一个字节都没动"要连时间一起断言。
-fn fingerprint_of(path: &Path) -> (Vec<u8>, std::time::SystemTime) {
+pub(crate) fn fingerprint_of(path: &Path) -> (Vec<u8>, std::time::SystemTime) {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let mtime = std::fs::metadata(path).unwrap().modified().unwrap();
     (bytes, mtime)
@@ -137,20 +144,28 @@ fn two_machines_one_step_ahead(tag: &str) -> (Fixture, String, PathBuf, PathBuf,
     (machine_a, id_a, saves_a, remote, packages)
 }
 
-/// ⚠ §6.5 第 1 步：**决定覆盖之后、落盘之前**强制重读一次云端索引。
-///
-/// 第二次读到的那份索引不再是"该覆盖"（这里造的是"索引自己不知道那一版的内容值"，
-/// 判定表第 3 格 ⇒ 要问）⇒ 本机**一个字节都不许动**，也**不许**自动上传。
+/// 冷却窗口内实际最新版本已前进，版本校验触发强刷，重判为内容值未知。
 #[test]
 fn a_second_index_read_that_no_longer_says_pull_touches_nothing() {
     let (machine_a, id_a, saves_a, remote, packages) =
         two_machines_one_step_ahead("launch-conflict");
     let save_file = saves_a.join("save.dat");
     let before = fingerprint_of(&save_file);
+    let baseline = baseline_bytes(&machine_a);
+    let calls = rclone_calls(&machine_a).len();
+    let previous = cloud_packages(&packages).pop().unwrap();
+    let newer = "20990101T000000000Z-12345678";
+    std::fs::copy(
+        packages.join(previous),
+        packages.join(format!("{newer}.zip")),
+    )
+    .unwrap();
+    let published = cloud_packages(&packages);
 
     // 云端那份索引被改了：这一条现在**没有** `latest_digest`（老索引、或者被人抹了）。
     // 第一次判定读的是第一台的**缓存**（里面有第二版的内容值），第二次读的是**桶里这份**。
     tamper_index(&remote, &id_a, |entry| {
+        entry["latest"] = json!(newer);
         let object = entry.as_object_mut().expect("一条索引该是个对象");
         assert!(
             object.remove("latest_digest").is_some(),
@@ -158,20 +173,16 @@ fn a_second_index_read_that_no_longer_says_pull_touches_nothing() {
         );
     });
 
-    // 触发启动前那条路。假 gamescope 立刻退出，所以回包是不是成功无所谓 ——
-    // 要看的全在**副作用**上。
-    machine_a.rpc("game.launch", json!({ "id": id_a, "selfcheck": true }));
+    launch_and_wait_for_blocked_upload(&machine_a, &id_a);
 
     assert_eq!(
         fingerprint_of(&save_file),
         before,
         "第二次读到的索引不再是「该覆盖」⇒ 本机一个字节都不许动"
     );
-    assert_eq!(
-        cloud_packages(&packages).len(),
-        2,
-        "没对上账就不许自动上传（闸门 b）：云端不该多出第三版"
-    );
+    assert_eq!(baseline_bytes(&machine_a), baseline);
+    assert_eq!(cloud_packages(&packages), published);
+    assert_launch_index_refresh(&machine_a, calls, None);
     // 而且说得出为什么：日志里那行是"这一局到底同步了什么"的入口。
     let logs = machine_a.logs();
     assert!(
@@ -180,30 +191,28 @@ fn a_second_index_read_that_no_longer_says_pull_touches_nothing() {
     );
 }
 
-/// ⚠ §6.5 第 3 步：包的 `manifest.digest` 与索引里的 `latest_digest` 对不上
-/// ⇒ **丢弃 staging + 报错，绝不铺**。
-///
-/// 造法：把索引里那条的值改成一个别的 64 位十六进制（包本身一个字节都没动）。判定
-/// 仍然认为"该覆盖本机"（索引说云端是新的一版），所以它会真的去下载、真的核对 ——
-/// 而这正是要验的那一步。
+/// 真实下载的 ZIP 内容已改变，清单、文件大小和索引摘要仍维持原值。
 #[test]
 fn a_package_whose_digest_disagrees_with_the_index_is_not_laid_down() {
-    let (machine_a, id_a, saves_a, remote, packages) = two_machines_one_step_ahead("launch-digest");
+    let (machine_a, id_a, saves_a, _remote, packages) =
+        two_machines_one_step_ahead("launch-digest");
     let save_file = saves_a.join("save.dat");
     let before = fingerprint_of(&save_file);
 
-    // 索引在骗人：它说这一版的内容值是别的什么东西。
-    tamper_index(&remote, &id_a, |entry| {
-        entry["latest_digest"] = json!("ab".repeat(32));
-    });
+    let baseline = baseline_bytes(&machine_a);
+    let calls = rclone_calls(&machine_a).len();
+    let package = cloud_packages(&packages).pop().unwrap();
+    replace_save_bytes(&packages.join(&package));
 
-    machine_a.rpc("game.launch", json!({ "id": id_a, "selfcheck": true }));
+    launch_and_wait_for_blocked_upload(&machine_a, &id_a);
 
     assert_eq!(
         fingerprint_of(&save_file),
         before,
         "包与索引对不上 ⇒ 绝不铺（本机存档连时间都不许变）"
     );
+    assert_eq!(baseline_bytes(&machine_a), baseline);
+    assert_launch_index_refresh(&machine_a, calls, Some(&package));
     assert_eq!(
         cloud_packages(&packages).len(),
         2,
@@ -211,8 +220,88 @@ fn a_package_whose_digest_disagrees_with_the_index_is_not_laid_down() {
     );
     let logs = machine_a.logs();
     assert!(
-        logs.contains("内容值与索引对不上"),
+        logs.contains("根据解包文件重新计算的内容值与索引对不上"),
         "日志里要看得见是哪一道核对拦下来的\n--- daemon log ---\n{logs}"
+    );
+}
+
+fn launch_and_wait_for_blocked_upload(fixture: &Fixture, id: &str) {
+    // 默认探针瞬间退出，daemon 不会为它建立会话。让假 gamescope 走完正常退出流程。
+    write_script(
+        &fixture.dir.join("bin/gamescope"),
+        "#!/bin/sh\nexec /bin/sleep 2\n",
+    );
+    let response = fixture.rpc("game.launch", json!({ "id": id, "selfcheck": true }));
+    assert!(
+        response["result"]["session_id"].is_string(),
+        "启动失败：{response}"
+    );
+    let state = || fixture.rpc("sync.game_status", json!({ "id": id }));
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let response = state();
+            response["result"]["last"]["action"] == "上传"
+                && response["result"]["auto_upload_blocked"]["reason"] == "launch_sync_not_done"
+                && response["result"]["last"]["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("对上账"))
+        }),
+        "退出上传闸门没有报告跳过：{}\n{}",
+        state(),
+        fixture.logs()
+    );
+}
+
+fn replace_save_bytes(package: &Path) {
+    let bytes = std::fs::read(package).unwrap();
+    let mut original = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut output = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut replaced = false;
+    for index in 0..original.len() {
+        let mut entry = original.by_index(index).unwrap();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        if entry.name().ends_with("/save.dat") {
+            assert_eq!(bytes, b"version-two");
+            bytes.copy_from_slice(b"tampered-v2");
+            replaced = true;
+        }
+        output
+            .start_file(entry.name(), zip::write::SimpleFileOptions::default())
+            .unwrap();
+        output.write_all(&bytes).unwrap();
+    }
+    assert!(replaced);
+    std::fs::write(package, output.finish().unwrap().into_inner()).unwrap();
+}
+
+fn assert_launch_index_refresh(fixture: &Fixture, before: usize, downloaded: Option<&str>) {
+    let calls = rclone_calls(fixture);
+    let copies: Vec<_> = calls[before..]
+        .iter()
+        .filter(|call| call.starts_with("copyto "))
+        .collect();
+    let refresh = copies
+        .iter()
+        .position(|call| call.contains("/index/kotori-index.json"))
+        .expect("校验失败后应强刷索引");
+    if let Some(package) = downloaded {
+        assert!(
+            copies[..refresh].iter().any(|call| call.contains(package)),
+            "应先真实下载包再强刷：{copies:?}"
+        );
+    } else {
+        assert!(
+            copies.iter().all(|call| !call.contains(".zip")),
+            "版本已偏离时不应下载包：{copies:?}"
+        );
+    }
+    assert_eq!(
+        copies
+            .iter()
+            .filter(|call| call.contains("/index/kotori-index.json"))
+            .count(),
+        1
     );
 }
 
@@ -328,7 +417,7 @@ fn baseline_file(fixture: &Fixture) -> PathBuf {
 }
 
 /// 基线文件的**字节**（"一字不动"要按字节断言，不是按解析出来的字段）。
-fn baseline_bytes(fixture: &Fixture) -> Vec<u8> {
+pub(crate) fn baseline_bytes(fixture: &Fixture) -> Vec<u8> {
     let path = baseline_file(fixture);
     std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }

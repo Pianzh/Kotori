@@ -33,63 +33,7 @@ pub(in crate::ui) fn parse_sync_status(value: &Value) -> Result<SyncStatus, Stri
     let games = value
         .get("games")
         .and_then(|v| v.as_array())
-        .map(|rows| {
-            rows.iter()
-                .map(|row| SyncGameRow {
-                    id: str_field(row, "id"),
-                    name: str_field(row, "name"),
-                    locations: row.get("locations").and_then(|v| v.as_u64()).unwrap_or(0),
-                    problem: row
-                        .get("location_problem")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                    // `auto_upload_blocked` 是 `null`（会自动传）或 `{reason, detail}`。
-                    // 界面要的是那句人话（`detail`），`reason` 是给日志与测试用的机器码。
-                    auto_upload_blocked: row
-                        .get("auto_upload_blocked")
-                        .filter(|value| !value.is_null())
-                        .and_then(|value| value.get("detail"))
-                        .and_then(|v| v.as_str())
-                        .filter(|text| !text.is_empty())
-                        .map(str::to_string),
-                    cloud_id: str_field(row, "cloud_id"),
-                    cloud_key: str_field(row, "cloud_key"),
-                    cloud_name: str_field(row, "cloud_name"),
-                    cloud_versions: row
-                        .get("cloud_versions")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    cloud_latest: str_field(row, "cloud_latest"),
-                    cloud_size: row.get("cloud_size").and_then(|v| v.as_u64()).unwrap_or(0),
-                    last: row.get("last").and_then(|last| {
-                        if last.is_null() {
-                            return None;
-                        }
-                        let action = last.get("action").and_then(|v| v.as_str()).unwrap_or("");
-                        let detail = last.get("detail").and_then(|v| v.as_str()).unwrap_or("");
-                        // `at` 是 UTC 的 RFC3339。从前用 `chars().take(16)` 直接切字符串:
-                        // 秒被切掉,而且把 UTC 原样显示出去 —— 国内用户看到的时刻永远早
-                        // 8 小时。解析成时刻再转本地时区,顺带把秒留住。
-                        let when = last
-                            .get("at")
-                            .and_then(|v| v.as_str())
-                            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-                            .map(|at| {
-                                at.with_timezone(&chrono::Local)
-                                    .format("%Y-%m-%d %H:%M:%S")
-                                    .to_string()
-                            })
-                            .unwrap_or_default();
-                        let mark = if last.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-                            "√"
-                        } else {
-                            "×"
-                        };
-                        Some(format!("{mark} {when} {action} {detail}"))
-                    }),
-                })
-                .collect()
-        })
+        .map(|rows| rows.iter().map(parse_sync_game_row).collect())
         .unwrap_or_default();
 
     Ok(SyncStatus {
@@ -155,6 +99,62 @@ pub(in crate::ui) fn parse_sync_status(value: &Value) -> Result<SyncStatus, Stri
             .map(str::to_string),
         games,
     })
+}
+
+pub(in crate::ui) fn parse_sync_game_row(row: &Value) -> SyncGameRow {
+    SyncGameRow {
+        id: str_field(row, "id"),
+        name: str_field(row, "name"),
+        locations: row.get("locations").and_then(|v| v.as_u64()).unwrap_or(0),
+        problem: row
+            .get("location_problem")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        // `auto_upload_blocked` 是 `null`（会自动传）或 `{reason, detail}`。
+        // 界面要的是那句人话（`detail`），`reason` 是给日志与测试用的机器码。
+        auto_upload_blocked: row
+            .get("auto_upload_blocked")
+            .filter(|value| !value.is_null())
+            .and_then(|value| value.get("detail"))
+            .and_then(|v| v.as_str())
+            .filter(|text| !text.is_empty())
+            .map(str::to_string),
+        cloud_id: str_field(row, "cloud_id"),
+        cloud_key: str_field(row, "cloud_key"),
+        cloud_name: str_field(row, "cloud_name"),
+        cloud_versions: row
+            .get("cloud_versions")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        cloud_latest: str_field(row, "cloud_latest"),
+        cloud_size: row.get("cloud_size").and_then(|v| v.as_u64()).unwrap_or(0),
+        last: row.get("last").and_then(|last| {
+            if last.is_null() {
+                return None;
+            }
+            let action = last.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let detail = last.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+            // `at` 是 UTC 的 RFC3339。从前用 `chars().take(16)` 直接切字符串:
+            // 秒被切掉,而且把 UTC 原样显示出去 —— 国内用户看到的时刻永远早
+            // 8 小时。解析成时刻再转本地时区,顺带把秒留住。
+            let when = last
+                .get("at")
+                .and_then(|v| v.as_str())
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .map(|at| {
+                    at.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M:%S")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            let mark = if last.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                "√"
+            } else {
+                "×"
+            };
+            Some(format!("{mark} {when} {action} {detail}"))
+        }),
+    }
 }
 
 /// One line summarising a sync result: how many locations moved, or what broke.

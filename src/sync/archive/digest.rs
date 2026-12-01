@@ -62,7 +62,15 @@ pub fn digest_of<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> S
 /// `Err` 表示"算不出来"（有文件读不动）：调用方必须把它当成"还没有 digest"，绝不许
 /// 拿一个残缺的值去比 —— 那会让"本机没动"与"本机动了"认错。
 pub fn local_digest(targets: &[SaveTarget]) -> Result<String, String> {
-    let entries = file_hashes(targets)?;
+    digest_for(targets, false)
+}
+
+pub(crate) fn backup_digest(targets: &[SaveTarget]) -> Result<String, String> {
+    digest_for(targets, true)
+}
+
+fn digest_for(targets: &[SaveTarget], complete: bool) -> Result<String, String> {
+    let entries = selected_hashes(targets, complete)?;
     let pairs: Vec<(&str, &str)> = entries
         .iter()
         .map(|(relative, hash)| (relative.as_str(), hash.as_str()))
@@ -76,17 +84,26 @@ pub fn local_digest(targets: &[SaveTarget]) -> Result<String, String> {
 /// 单独暴露出来是为了"同一批字节只读一遍"：打包那条路已经把它们读进内存了，将来要把
 /// "读文件"与"算 digest"合成一次读时，接口就在这里（[`digest_of`] 随时能接住那批哈希）。
 pub fn file_hashes(targets: &[SaveTarget]) -> Result<Vec<(String, String)>, String> {
+    selected_hashes(targets, false)
+}
+
+fn selected_hashes(
+    targets: &[SaveTarget],
+    complete: bool,
+) -> Result<Vec<(String, String)>, String> {
     let mut locations = Vec::new();
     let mut missing = Vec::new();
     let mut excluded = 0;
     let files = collect_all(targets, &mut locations, &mut missing, &mut excluded)?;
+    if complete && !missing.is_empty() {
+        return Err("存档范围缺少必需的文件或目录，或没有匹配的文件".into());
+    }
 
     let mut entries = Vec::with_capacity(files.len());
-    for (_key, absolute, relative) in files {
+    for (key, absolute, relative) in files {
         // 读不到（盘拔了、没权限）就如实报错：调用方必须把它当成"算不出来"，
         // 绝不许拿一个残缺的值去比。
-        let bytes = std::fs::read(&absolute)
-            .map_err(|e| format!("读取 {} 失败: {e}", absolute.display()))?;
+        let bytes = super::gather::read_selected(targets, &key, &absolute, &relative)?;
         entries.push((relative, hash_bytes(&bytes)));
     }
     Ok(entries)

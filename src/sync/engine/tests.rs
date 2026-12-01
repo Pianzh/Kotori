@@ -78,6 +78,7 @@ fn temp(tag: &str) -> PathBuf {
 
 fn target(local: &Path, key: &str) -> SaveTarget {
     SaveTarget {
+        root_rules: None,
         key: key.to_string(),
         configured: key.to_string(),
         local: local.to_path_buf(),

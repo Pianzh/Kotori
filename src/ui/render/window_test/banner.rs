@@ -11,6 +11,38 @@ use super::*;
 use crate::ui::message::ConflictAction::{KeepLocal, Later, UseCloud};
 use crate::ui::{SnapshotBaseline, SnapshotCloud, SnapshotIndex, SnapshotLocal, SyncSnapshot};
 
+#[test]
+fn background_notice_shows_once_for_three_seconds() {
+    use i_slint_backend_testing::{ElementHandle, mock_elapsed_time};
+    use std::time::Duration;
+
+    let mut ui = ui();
+    let visible = |ui: &Ui| {
+        ElementHandle::find_by_element_id(&ui.window, "AppWindow::background-notice-banner")
+            .next()
+            .is_some()
+    };
+    render(&mut ui);
+    assert!(!visible(&ui));
+    ui.app.background_sync_status = serde_json::from_value(serde_json::json!({
+        "running": false,
+        "issues": [{"id":"demo", "name":"Demo", "kind":"failed", "detail":"未同步"}]
+    }))
+    .unwrap();
+    render(&mut ui);
+    mock_elapsed_time(Duration::ZERO);
+    assert!(visible(&ui));
+    mock_elapsed_time(Duration::from_millis(2999));
+    show_tab(&mut ui, Tab::Settings);
+    render(&mut ui);
+    assert!(visible(&ui));
+    mock_elapsed_time(Duration::from_millis(1));
+    assert!(!visible(&ui));
+    ui.app.background_sync_status.issues[0].kind = "conflict".into();
+    render(&mut ui);
+    assert!(!visible(&ui));
+}
+
 fn digest(seed: u8) -> String {
     format!("{seed:02x}").repeat(32)
 }

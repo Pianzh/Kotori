@@ -120,6 +120,7 @@ impl App {
                         match scope {
                             SaveScope::Auto => {}
                             SaveScope::Paths => {
+                                draft.root_save_editor.invalidate_location();
                                 draft.game_dir_original = attempt.draft.game_dir.clone();
                                 draft.exe_original = attempt.draft.exe.clone();
                                 draft.game_dir_mount_original =

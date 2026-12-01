@@ -23,6 +23,7 @@ fn temp(tag: &str) -> PathBuf {
 
 fn target(key: &str, local: &Path) -> SaveTarget {
     SaveTarget {
+        root_rules: None,
         key: key.to_string(),
         configured: key.to_string(),
         local: local.to_path_buf(),
@@ -53,11 +54,12 @@ fn entry(key: &str, path: &str, size: u64, mtime_ms: i64) -> Entry {
 
 fn manifest(entries: Vec<Entry>) -> Manifest {
     Manifest {
-        format: FORMAT,
+        format: DIRECTORY_FORMAT,
         created: "2026-09-15T12:00:00Z".to_string(),
         locations: Vec::new(),
         identity: None,
         digest: None,
+        save_paths: None,
         entries,
     }
 }
@@ -263,10 +265,9 @@ fn a_package_that_tries_to_escape_its_directory_is_refused() {
     assert!(!safe_rel("C:/Windows/System32/x.dll"));
     assert!(!safe_rel("c:x"));
     assert!(!safe_rel("D:/"));
-    // 只认开头那一个字母 + 冒号：正常文件名里的冒号不受影响（Linux 上合法，
-    // 而 Windows 上它本来就建不出这种文件）。
-    assert!(safe_rel("saves/save:01.dat"));
-    assert!(safe_rel("a/b:c"));
+    // Linux 的普通目录包兼容本地带冒号文件名；Windows 拒绝设备/数据流路径。
+    assert_eq!(safe_rel("saves/save:01.dat"), !cfg!(windows));
+    assert_eq!(safe_rel("a/b:c"), !cfg!(windows));
 
     // 存档位置的 key 只许是单段的 `[a-z0-9_-]`(那正是 `save_key` 的产出)。不校验也不会
     // 出事(key 匹配不上任何本机位置),但那份安全是跨模块的隐式约定,得有测试守着。
@@ -314,10 +315,10 @@ fn a_manifest_from_a_newer_kotori_is_refused_rather_than_guessed() {
 }
 
 /// 格式兼容（PLATFORMS.md §6.1(e)）：**继续接受格式 2**（那时 `digest` 是 `None`），
-/// 只拒绝比本机新的；新写出来的包一律是 3。
+/// 只拒绝比本机新的；普通目录新打包仍是格式 3。
 #[test]
 fn a_manifest_from_format_two_still_reads_but_has_no_digest() {
-    assert_eq!(FORMAT, 3, "清单格式到 3 了（多了 digest）");
+    assert_eq!(DIRECTORY_FORMAT, 3, "普通目录继续使用带 digest 的旧格式");
 
     // 一份格式 2 的包：有 identity，没有 digest。
     let older = r#"{"format":2,"created":"2026-09-15T12:00:00Z","locations":["rel-a"],
@@ -340,7 +341,7 @@ fn a_manifest_from_format_two_still_reads_but_has_no_digest() {
 /// 打包写出来的清单：格式是 3、带着内容值，而且**与单独算一遍 digest 的结果一致**
 /// （两条路必须是同一个值，否则 §6.5 第 3 步的核对永远过不去）。
 #[test]
-fn packing_writes_the_latest_format_and_the_same_digest_as_a_standalone_run() {
+fn packing_writes_the_directory_format_and_the_same_digest_as_a_standalone_run() {
     let dir = temp("digest-written");
     let saves = dir.join("saves");
     write(&saves, "save01.sav", "one");
@@ -355,7 +356,7 @@ fn packing_writes_the_latest_format_and_the_same_digest_as_a_standalone_run() {
     assert_eq!(report.digest.len(), DIGEST_HEX_LEN, "{}", report.digest);
 
     let manifest = read_manifest(&zip).unwrap();
-    assert_eq!(manifest.format, FORMAT);
+    assert_eq!(manifest.format, DIRECTORY_FORMAT);
     assert_eq!(manifest.digest.as_deref(), Some(expected.as_str()));
     // 形状对：`skip_serializing_if` 不许把它省掉（省掉就等于"这一版没有内容值"）。
     let raw = serde_json::to_string(&manifest).unwrap();

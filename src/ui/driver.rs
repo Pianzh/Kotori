@@ -61,6 +61,7 @@ impl Ui {
     pub(super) fn reseed_detail(&mut self) {
         self.detail_seed = self.detail_seed.wrapping_add(1);
         self.window.set_detail_seed(self.detail_seed);
+        crate::ui::root_saves::render(self);
     }
 }
 

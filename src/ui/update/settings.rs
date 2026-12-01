@@ -15,7 +15,6 @@ pub(super) fn is_settings_message(message: &Message) -> bool {
     matches!(
         message,
         Message::ServiceStart
-            | Message::ServiceStarted(..)
             | Message::ServiceStop
             | Message::ServiceStopped(..)
             | Message::WineStatusLoaded(..)
@@ -47,11 +46,35 @@ pub(super) fn is_settings_message(message: &Message) -> bool {
 }
 
 impl App {
+    pub(in crate::ui) fn load_tab_data(&mut self) -> Task<Message> {
+        if self.daemon_startup != daemon_startup::StartupState::Ready {
+            return Task::none();
+        }
+        match self.tab {
+            Tab::Cloud => self.cloud_entered(),
+            Tab::Settings | Tab::Sync => {
+                let wine =
+                    self.activity("探测 wine", load_wine_status(), Message::WineStatusLoaded);
+                let detail = if self.tab == Tab::Settings {
+                    self.activity(
+                        "检查运行环境",
+                        load_environment(),
+                        Message::EnvironmentLoaded,
+                    )
+                } else {
+                    self.reload_sync()
+                };
+                Task::batch([wine, detail])
+            }
+            _ => Task::none(),
+        }
+    }
+
     /// 会话轮询的那一拍:问一次状态,并挂上下一拍。
     ///
     /// 单独成函数是有理由的:`Tick` 是"只能由自身续期"的链,后台任务 panic 时那一拍会
     /// 被整条丢掉 —— [`Message::EffectPanicked`] 负责把同一拍重新接上(见 `driver::spawn`)。
-    pub(super) fn poll_status(&self) -> Task<Message> {
+    pub(super) fn poll_status(&mut self) -> Task<Message> {
         let socket = self.daemon_socket.clone();
         let poll = Task::perform(
             async move { load_status(&socket).await },
@@ -60,6 +83,15 @@ impl App {
         let next = Task::perform(async { tokio::time::sleep(STATUS_POLL).await }, |_| {
             Message::Tick
         });
+        let poll = match self.daemon_startup {
+            daemon_startup::StartupState::Pending | daemon_startup::StartupState::Deferred
+                if !self.daemon_paused =>
+            {
+                self.begin_daemon_startup()
+            }
+            daemon_startup::StartupState::Checking if !self.daemon_paused => Task::none(),
+            _ => poll,
+        };
         Task::batch([poll, next])
     }
 
@@ -71,59 +103,43 @@ impl App {
         match message {
             // ── 后台服务(守护进程)的启停 ────────────────────────────────────
             Message::ServiceStart => {
+                if self.service_busy {
+                    return Task::none();
+                }
+                self.background_start_sent = false;
+                self.set_daemon_paused(false);
                 self.service_busy = true;
                 self.service_msg = None;
-                self.activity(
-                    "启动后台服务",
-                    async { start_daemon().await },
-                    Message::ServiceStarted,
-                )
-            }
-            Message::ServiceStarted(result) => {
-                self.service_busy = false;
-                match result {
-                    Ok(message) => {
-                        self.daemon_paused = false;
-                        self.service_msg = Some(FormMsg::ok(message));
-                        // 起来了就把库重新读一遍(顺便把连接状态摆正)。
-                        self.retry_attempts = 0;
-                        self.activity(
-                            "重新连接后台服务",
-                            async { connect_and_load().await },
-                            Message::GamesLoaded,
-                        )
-                    }
-                    Err(e) => {
-                        self.service_msg = Some(FormMsg::error(format!("启动失败: {e}")));
-                        Task::none()
-                    }
-                }
+                self.begin_daemon_startup()
             }
             Message::ServiceStop => {
                 // 先立旗再发请求:回包还没回来时那次会话轮询就可能已经在路上了。
-                self.daemon_paused = true;
+                self.set_daemon_paused(true);
                 self.service_busy = true;
                 self.service_msg = None;
-                self.activity(
-                    "停止后台服务",
-                    async { stop_daemon().await },
-                    Message::ServiceStopped,
-                )
+                if self.daemon_startup == daemon_startup::StartupState::Checking {
+                    return Task::none();
+                }
+                self.send_manual_stop(false)
             }
             Message::ServiceStopped(result) => {
                 self.service_busy = false;
                 match result {
                     Ok(message) => {
+                        self.daemon_startup = daemon_startup::StartupState::Pending;
+                        self.daemon_stopped_at = Some(std::time::Instant::now());
+                        self.background_start_sent = false;
                         self.daemon_connected = Some(false);
                         // 会话列表随之作废:守护进程走了,这里再也问不到谁在跑。
                         self.running.clear();
+                        self.background_sync_status = BackgroundSyncStatus::default();
                         self.service_msg = Some(FormMsg::ok(format!(
                             "{message}（正在玩的游戏不受影响,但它退出后不会再自动上传存档）"
                         )));
                     }
                     Err(e) => {
                         // 没停掉就别立那块牌子,否则界面在说一件没发生的事。
-                        self.daemon_paused = false;
+                        self.set_daemon_paused(false);
                         self.service_msg = Some(FormMsg::error(format!("停止失败: {e}")));
                     }
                 }
@@ -263,6 +279,7 @@ impl App {
                     .draft
                     .as_mut()
                     .and_then(|d| d.save_paths.get_mut(index))
+                    .filter(|entry| entry.kind != "root_whitelist")
                 {
                     entry.kind = kind;
                 }
@@ -271,6 +288,7 @@ impl App {
             Message::SavePathChanged(index, value) => {
                 if let Some(draft) = self.draft.as_mut()
                     && let Some(entry) = draft.save_paths.get_mut(index)
+                    && entry.kind != "root_whitelist"
                 {
                     entry.path = value.clone();
                     // 手动敲的路径也自动认 kind(用户 2026-09-19),优先级与「浏览…」
@@ -291,19 +309,23 @@ impl App {
                     .draft
                     .as_mut()
                     .and_then(|d| d.save_paths.get_mut(index))
+                    .filter(|entry| entry.kind != "root_whitelist")
                 {
                     entry.exclude = value;
                 }
                 Task::none()
             }
             Message::AddSavePath => {
-                if let Some(draft) = &mut self.draft {
+                if let Some(draft) = &mut self.draft
+                    && crate::ui::root_saves::root_entry(&draft.save_paths).is_none()
+                {
                     // 默认给相对写法:它是推荐顺序的第一位(用户 2026-09-19),
                     // 输入路径后 kind 还会自动跟着文本走。
                     draft.save_paths.push(SavePathDraft {
                         kind: "relative".to_string(),
                         path: "savedata".to_string(),
                         exclude: String::new(),
+                        rules: Vec::new(),
                     });
                 }
                 Task::none()
@@ -311,6 +333,7 @@ impl App {
             Message::RemoveSavePath(index) => {
                 if let Some(draft) = &mut self.draft
                     && index < draft.save_paths.len()
+                    && draft.save_paths[index].kind != "root_whitelist"
                 {
                     draft.save_paths.remove(index);
                 }
@@ -318,7 +341,24 @@ impl App {
             }
             Message::Tick => self.poll_status(),
             Message::StatusLoaded(Ok(status)) => {
+                if self.daemon_paused
+                    && (self.service_busy
+                        || matches!((status.requested_at, self.daemon_stopped_at), (Some(requested), Some(stopped)) if requested <= stopped))
+                {
+                    return Task::none();
+                }
+                if self.daemon_startup == daemon_startup::StartupState::Ready
+                    && status.protocol_revision.unwrap_or_default() < crate::rpc::PROTOCOL_REVISION
+                {
+                    self.daemon_startup = daemon_startup::StartupState::Pending;
+                    self.background_start_sent = false;
+                }
                 self.running = status.sessions;
+                let background_finished = self.observe_background_status(
+                    status.requested_at,
+                    status.background_auto_sync,
+                    status.background_sync,
+                );
                 // 配置落点跟着同一次回包刷新 —— 别处切过(CLI、另一台界面)这边也跟上。
                 self.config_source = status.config;
                 self.daemon_connected = Some(true);
@@ -329,14 +369,35 @@ impl App {
                 // 发出之前"就发出去的,拿它撤销用户刚点的「停止服务」,界面会从"已停止"
                 // 跳回"未运行",用户再点一次刷新就把守护进程又拉回来了(BUG-18)。
                 if !self.service_busy {
-                    self.daemon_paused = false;
+                    let was_paused = self.daemon_paused;
+                    self.set_daemon_paused(false);
+                    if was_paused {
+                        return self.begin_daemon_startup();
+                    }
                 }
-                Task::none()
+                if self.daemon_startup != daemon_startup::StartupState::Ready {
+                    return Task::none();
+                }
+                let start = self.start_background_sync_once();
+                if background_finished && let Some(id) = self.selected.clone() {
+                    self.sync_banner = SyncBanner::default();
+                    return Task::batch([
+                        start,
+                        self.load_detail_sync(id.clone()),
+                        self.banner_requested(&id),
+                    ]);
+                }
+                start
             }
             Message::StatusLoaded(Err(e)) => {
                 // Do not fight the reconnect loop for the error banner; just
                 // mark the daemon as gone and let the user see it.
                 self.daemon_connected = Some(false);
+                if self.daemon_startup == daemon_startup::StartupState::Ready && !self.daemon_paused
+                {
+                    self.daemon_startup = daemon_startup::StartupState::Pending;
+                    self.background_start_sent = false;
+                }
                 tracing::debug!("status poll failed: {e}");
                 Task::none()
             }

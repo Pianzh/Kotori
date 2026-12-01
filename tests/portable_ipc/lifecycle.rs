@@ -2,9 +2,9 @@
 
 use std::io::Read;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::fixture::{ChildGuard, Fixture, wait_until};
 
@@ -74,46 +74,49 @@ fn journey(observe: bool) {
         wait_until(Duration::from_secs(30), || !has_session(&fixture)),
         "session outlived game"
     );
-    let packages = fixture.dir.join("bucket/fixture/saves/games/journey");
-    // ⚠ 先等**桶里出现包**：这是纯文件系统观察，一个 RPC 都不发。从前这里是在
-    // `wait_until` 里每 50ms 问一次 `sync.status`，几百个请求堆在一起 —— Windows
-    // 上每个 `sync.status` 背后都要探一遍引擎，几十上百发叠起来，总有一发会撞上
-    // fixture 的超时（2026-09-25 连着几轮挂在 `sync.status` 上，而同一份代码在
-    // Linux 上全绿）。同步点该是**直接证据**，不是把 daemon 压垮。
+    let remote = fixture.dir.join("bucket/fixture/saves");
+    let packages = remote.join("games/journey");
+    let index_path = remote.join("index/kotori-index.json");
+    let mut published = None;
+    // 包先上传，索引后发布。等待索引指向实际包的过程只读桶，不发 RPC。
     assert!(
         wait_until(Duration::from_secs(30), || {
-            std::fs::read_dir(&packages)
-                .map(|entries| {
-                    entries
-                        .flatten()
-                        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "zip"))
-                })
-                .unwrap_or(false)
+            let index = std::fs::read(&index_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            let Some(game) = index.as_ref().and_then(|index| {
+                index["games"]
+                    .as_array()?
+                    .iter()
+                    .find(|game| game["cloud_key"] == "journey")
+            }) else {
+                return false;
+            };
+            let (Some(stamp), Some(digest)) =
+                (game["latest"].as_str(), game["latest_digest"].as_str())
+            else {
+                return false;
+            };
+            let package = packages.join(format!("{stamp}.zip"));
+            if !package.is_file() {
+                return false;
+            }
+            assert_eq!(game["versions"], 1, "{game}");
+            published = Some((package, digest.to_owned()));
+            true
         }),
-        "exit upload did not publish a package\n{}",
+        "exit upload did not publish an index entry and its package\n{}",
         fixture.logs()
     );
-    // 包已经在那儿了，再问一次 daemon 的记账（一次请求，不是几百次）。
-    let response = fixture.rpc("sync.status", json!({}));
-    assert!(
-        response["result"]["games"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|g| {
-                g["id"] == "journey" && g["last"]["ok"] == true && g["last"]["action"] == "上传"
-            }),
-        "sync.status 没记下这次上传: {response}\n{}",
-        fixture.logs()
-    );
-    let files: Vec<_> = std::fs::read_dir(&packages)
-        .unwrap()
-        .map(Result::unwrap)
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "zip"))
-        .collect();
-    assert_eq!(files.len(), 1, "one exit should publish one package");
+    let (package, digest) = published.unwrap();
     // 独立读取 ZIP，防止上传与恢复两端共享错误却互相抵消。
-    let mut archive = zip::ZipArchive::new(std::fs::File::open(files[0].path()).unwrap()).unwrap();
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&package).unwrap()).unwrap();
+    let manifest: Value =
+        serde_json::from_reader(archive.by_name("kotori-manifest.json").unwrap()).unwrap();
+    assert_eq!(
+        manifest["digest"], digest,
+        "index digest must identify the published package"
+    );
     let mut found = 0;
     for index in 0..archive.len() {
         let mut file = archive.by_index(index).unwrap();
@@ -125,6 +128,35 @@ fn journey(observe: bool) {
         }
     }
     assert_eq!(found, 1, "uploaded archive lacks game progress");
+    drop(archive);
+
+    // 索引发布后 daemon 才记账；每秒最多一次请求，直到目标游戏记录最终上传结果。
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let response = fixture.rpc("sync.status", json!({}));
+        let games = response["result"]["games"]
+            .as_array()
+            .expect("sync.status must return games");
+        if let Some(game) = games.iter().find(|game| game["id"] == "journey")
+            && game["last"]["action"] == "上传"
+        {
+            assert_eq!(game["last"]["ok"], true, "{response}\n{}", fixture.logs());
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "sync.status 没记下这次上传: {response}\n{}",
+            fixture.logs()
+        );
+        std::thread::sleep(Duration::from_secs(1).min(remaining));
+    }
+    let files: Vec<_> = std::fs::read_dir(&packages)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "zip"))
+        .collect();
+    assert_eq!(files, [package], "one exit should publish one package");
     fixture.shutdown();
 }
 

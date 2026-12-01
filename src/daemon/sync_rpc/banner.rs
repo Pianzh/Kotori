@@ -28,12 +28,7 @@
 //! 横幅是**每次进页面**都要画的东西，而读一遍存档不是（另一条路"进页面读一遍存档"与
 //! "平时绝不读内容"直接冲突，已提给用户裁决，见交接回报）。
 //!
-//! ## 缓存过期就自动刷新一次（§6.11 第 2 条）
-//!
-//! 手上那份索引的 `cached_at` 超过 [`CACHE_TTL`] ⇒ **自动去云端读一次**（`refresh = true`）；
-//! 只有"**过期且刷新失败**"才在回包里带上 `stale` + `refresh_error` + `cached_at`，界面据此
-//! 写「索引已过期，刷新失败」。⚠ 刷新**绝不阻塞页面**：这条路本身是异步的，失败就带着手上
-//! 那份旧索引照常出横幅。
+//! 索引只读本机缓存。超过 [`CACHE_TTL`] 时标记过期，并附最近一次自动刷新的错误。
 
 use super::launch_cloud::CloudNow;
 use super::launch_report::decision_code;
@@ -42,6 +37,7 @@ use crate::sync::archive;
 use crate::sync::baseline::{self, Baseline};
 use crate::sync::decision::{self, Decision, LocalState};
 use crate::sync::index_cache::CACHE_TTL;
+use crate::sync::root_scope::RootScope;
 
 /// `sync.snapshot` 的一个回包（字段名与 §6.3 的三方一一对应）。
 ///
@@ -53,6 +49,7 @@ pub(in crate::daemon) struct Snapshot {
     pub(super) local_empty: bool,
     /// 本机的内容值 —— **只有算过才有**（见文件头那段）。
     pub(super) local_digest: Option<String>,
+    pub(super) local_scope: Option<RootScope>,
     pub(super) cloud: CloudNow,
     pub(super) cloud_key: String,
     pub(super) baseline: Option<Baseline>,
@@ -75,7 +72,7 @@ impl Snapshot {
         let (cloud_state, cloud_stamp, cloud_digest) = match &self.cloud {
             CloudNow::Unknown => ("unknown", Value::Null, Value::Null),
             CloudNow::None => ("none", Value::Null, Value::Null),
-            CloudNow::Known { stamp, digest } => (
+            CloudNow::Known { stamp, digest, .. } => (
                 "known",
                 json!(stamp),
                 digest.as_ref().map_or(Value::Null, |d| json!(d)),
@@ -86,6 +83,7 @@ impl Snapshot {
                 "stamp": baseline.stamp,
                 "digest": baseline.digest,
                 "mtime_ms": baseline.mtime_ms,
+                "save_paths": baseline.save_paths,
             })
         });
         json!({
@@ -95,12 +93,14 @@ impl Snapshot {
                 "empty": self.local_empty,
                 // `null` = **没算过**（不是"算出来是空"）—— 界面据此写「—（未核对）」。
                 "digest": self.local_digest,
+                "save_paths": self.local_scope,
             },
             "cloud": {
                 "state": cloud_state,
                 "stamp": cloud_stamp,
                 "digest": cloud_digest,
                 "key": self.cloud_key,
+                "save_paths": self.cloud.scope(),
             },
             "baseline": baseline,
             "decision": decision_code(&self.decision),
@@ -130,7 +130,25 @@ impl Daemon {
     /// [`Self::rpc_sync_snapshot`] 的实体（测试直接叫它，免得为了一个 `Value` 再解一遍 JSON）。
     pub(in crate::daemon) async fn sync_snapshot(&self, game_id: &str) -> Snapshot {
         // 本机这一版：**只 `stat`**（一个字节的内容都不读）。
-        let targets = self.sync_targets(game_id).await.map(|(_, targets)| targets);
+        let (targets, cloud_id, cloud_key, signature) = {
+            let config = self.config.read().await;
+            let game = config.games.get(game_id);
+            let targets = match game {
+                Some(game) if !game.save_paths.is_empty() => sync::targets(game, &config),
+                Some(game) => Err(format!("「{}」还没有配置存档位置", game.name)),
+                None => Err(format!("配置中找不到游戏: {game_id}")),
+            };
+            let cloud_id = game.and_then(|game| game.cloud_id.clone());
+            let cloud_key = game
+                .map(|game| game.cloud_dir.as_deref().unwrap_or(game_id).to_owned())
+                .unwrap_or_default();
+            (
+                targets,
+                cloud_id,
+                cloud_key,
+                sync::signature::of(&config.sync),
+            )
+        };
         let (mtime_ms, local_empty, problem) = match &targets {
             Ok(targets) => match archive::local_mtime_ms(targets) {
                 // 「本地为空」= **所有存档位置都不在**。空**目录**（位置在、里面一个文件都没有）
@@ -149,8 +167,36 @@ impl Daemon {
         let baseline = baseline::load(game_id);
         // 本机的内容值：**只从登记簿里取**（见文件头那段冲突）；没有基线时基线那一行就是
         // 本机这一版（§6.3 第 4/5 格），所以那一格可以直接填基线的值。
-        let local_digest = problem
-            .is_none()
+        let local_scope = targets
+            .as_ref()
+            .ok()
+            .and_then(|targets| RootScope::from_targets(targets).ok().flatten());
+
+        let cached = signature
+            .as_deref()
+            .and_then(|signature| self.cached_index(signature));
+        let index_from_cache = cached.is_some();
+        let cached_at = cached
+            .as_ref()
+            .map(|view| view.cached_at.clone())
+            .unwrap_or_default();
+        let stale = cache_expired(&cached_at);
+        let refresh_error = if stale {
+            signature
+                .as_deref()
+                .and_then(|signature| self.refresh_error(signature))
+        } else {
+            None
+        };
+        let cloud = cached.as_ref().map_or(CloudNow::Unknown, |cached| {
+            CloudNow::from_index(cached.index.as_ref(), cloud_id.as_deref())
+        });
+        let scoped = local_scope.is_some()
+            || cloud.scope().is_some()
+            || baseline
+                .as_ref()
+                .is_some_and(|old| old.save_paths.is_some());
+        let local_digest = (problem.is_none() && !scoped)
             .then(|| {
                 self.sync
                     .digests
@@ -158,58 +204,31 @@ impl Daemon {
                     .or_else(|| baseline.as_ref().map(|b| b.digest.clone()))
             })
             .flatten();
-
-        // ── 索引：本地缓存优先；过期就自动刷新一次（§6.11 第 2 条）──
-        // ⚠ **一次采样，一处真相**：这一趟用哪一份索引，就报那一份的 `cached_at` / `from_cache`；
-        //   刷新失败时照旧用**刷新前**手上那份（它才是横幅上显示的那个云端）。
-        let cached = self.cloud_index_view(false).await.ok();
-        let mut index_from_cache = cached.as_ref().map(|view| view.from_cache).unwrap_or(false);
-        let mut cached_at = cached
-            .as_ref()
-            .map(|view| view.cached_at.clone())
-            .unwrap_or_default();
-        let stale = match &cached {
-            Some(view) => cache_expired(&view.cached_at),
-            // 连缓存都读不到（云同步没配齐）：当作过期，去刷一次。
-            None => true,
-        };
-        let mut refresh_error = None;
-        if stale {
-            match self.cloud_index_view(true).await {
-                Ok(fresh) => {
-                    index_from_cache = fresh.from_cache;
-                    cached_at = fresh.cached_at;
-                }
-                Err(error) => {
-                    tracing::debug!(
-                        "{game_id}: 索引过期了，自动刷新失败（照旧用手上那份）: {error}"
-                    );
-                    refresh_error = Some(error);
-                }
-            }
-        }
-
-        // 云端那一侧：就用上面这一份（**不再多读一次**）。
-        let cloud = self.cloud_now(game_id, false).await;
-        let cloud_key = self.cloud_key_of(game_id).await.unwrap_or_default();
         let decision = match &problem {
             // 连"本机现在长什么样"都读不到 ⇒ 什么都不做（与启动前那条路同一个方向）。
             Some(problem) => Decision::NoSync {
                 reason: problem.clone(),
             },
-            None => decision::decide(
+            None => decision::decide_scoped(
                 &LocalState {
                     mtime_ms,
                     digest: local_digest.as_deref(),
                 },
+                local_scope.as_ref(),
                 baseline.as_ref(),
                 &cloud.state(),
+                cloud.scope(),
             ),
         };
+        let problem = problem.or_else(|| match &decision {
+            Decision::NoSync { reason } if scoped => Some(reason.clone()),
+            _ => None,
+        });
         Snapshot {
             local_mtime_ms: mtime_ms,
             local_empty,
             local_digest,
+            local_scope,
             cloud,
             cloud_key,
             baseline,

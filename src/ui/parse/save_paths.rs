@@ -19,6 +19,11 @@ pub(in crate::ui) fn save_paths_to_json(paths: &[SavePathDraft]) -> Value {
         paths
             .iter()
             .map(|entry| {
+                if entry.kind == "root_whitelist" {
+                    return serde_json::json!({
+                        "kind": "root_whitelist", "path": ".", "rules": entry.rules,
+                    });
+                }
                 let mut object = serde_json::Map::new();
                 object.insert("kind".into(), Value::String(entry.kind.clone()));
                 object.insert("path".into(), Value::String(entry.path.clone()));
@@ -66,6 +71,10 @@ pub(in crate::ui) fn parse_save_paths(value: Option<&Value>) -> Vec<SavePathDraf
                                 .join(", ")
                         })
                         .unwrap_or_default(),
+                    rules: item
+                        .get("rules")
+                        .and_then(|rules| serde_json::from_value(rules.clone()).ok())
+                        .unwrap_or_default(),
                 })
                 .collect()
         })
@@ -83,11 +92,13 @@ mod tests {
                 kind: "windows".into(),
                 path: "%APPDATA%\\Game".into(),
                 exclude: "*.log, cache/".into(),
+                rules: vec![],
             },
             SavePathDraft {
                 kind: "relative".into(),
                 path: "savedata".into(),
                 exclude: String::new(),
+                rules: vec![],
             },
         ];
 
@@ -113,5 +124,17 @@ mod tests {
         assert_eq!(kind_placeholder("windows"), "%APPDATA%\\Game\\save");
         assert!(kind_placeholder("relative").contains("save"));
         assert!(kind_placeholder("absolute").starts_with('/'));
+    }
+
+    #[test]
+    fn stored_root_whitelist_round_trips_as_one_location() {
+        let json = serde_json::json!([{
+            "kind":"root_whitelist", "path":".", "rules":[
+                {"kind":"file", "path":"settings.dat"},
+                {"kind":"folder", "path":"slots"},
+                {"kind":"numbered", "path":"SAVE{数字}.DAT"}
+            ]
+        }]);
+        assert_eq!(save_paths_to_json(&parse_save_paths(Some(&json))), json);
     }
 }
