@@ -154,6 +154,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parallel_identity_uploads_keep_each_games_card() {
+        let fake = FakeRclone::new("parallel-identity");
+        let runner = fake.runner(0);
+        let a = GameIdentity::new("cloud-a", "A");
+        let b = GameIdentity::new("cloud-b", "B");
+        let (key_a, key_b) = tokio::try_join!(
+            runner.write_identity("a", &a),
+            runner.write_identity("b", &b),
+        )
+        .unwrap();
+        assert_eq!(card(&fake, &key_a), a);
+        assert_eq!(card(&fake, &key_b), b);
+
+        // 即使调度刚好让两个 copyto 依次完成，仍能检出复用源文件的回归。
+        let copies = fake.calls_matching("copyto ");
+        assert_eq!(copies.len(), 2);
+        let source = |i: usize| copies[i].rsplit_once(" kotori:").unwrap().0;
+        assert_ne!(source(0), source(1));
+    }
+
+    #[tokio::test]
     async fn a_first_upload_mints_one_identity_and_writes_the_card() {
         let fake = FakeRclone::new("identity-new");
         let runner = fake.runner(0);

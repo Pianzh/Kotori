@@ -19,6 +19,7 @@ use crate::util::exec::Quiet;
 use super::super::archive::{self, Manifest, PackReport};
 use super::super::cloud::{self, CloudGame, GameIdentity, PackIdentity};
 use super::super::save_targets::SaveTarget;
+use super::super::scratch::ScratchDir;
 use super::super::versions::{VersionInfo, parse_json_versions};
 use super::super::{
     SyncError, copyto_args, deletefile_args, game_remote, list_dirs_args, list_files_args,
@@ -380,11 +381,9 @@ impl RcloneZip {
         work_dir: &Path,
     ) -> Result<String, SyncError> {
         let dir = self.identity_dir(game_id, &identity.cloud_id).await?;
-        // 身份卡要在**这一步**就写下去，而临时目录可能还没被建出来（上传那条路是
-        // 先定身份、再进打包流程，`Staging` 是后建的）。
-        std::fs::create_dir_all(work_dir)
-            .map_err(|e| SyncError::Command(format!("无法创建 {}: {e}", work_dir.display())))?;
-        let local = work_dir.join(cloud::IDENTITY_FILE);
+        // copyto 完成前，其他游戏上传身份卡不能改写这次传输的源文件。
+        let scratch = ScratchDir::new(work_dir).map_err(SyncError::Command)?;
+        let local = scratch.path().join(cloud::IDENTITY_FILE);
         let text = serde_json::to_string_pretty(identity)
             .map_err(|e| SyncError::Command(format!("身份卡序列化失败: {e}")))?;
         std::fs::write(&local, text)
