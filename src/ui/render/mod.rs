@@ -35,6 +35,7 @@ mod confirm;
 mod detail;
 mod games;
 mod graphics;
+mod launch;
 mod settings;
 mod sync;
 mod versions;
@@ -61,6 +62,7 @@ pub(super) fn render(ui: &mut Ui) {
     push_versions(ui);
     push_settings(ui);
     graphics::push(ui);
+    launch::push(ui);
 
     // 调试面板（设置页那一块「调试」，见 `ui::debug`）：**两半都要有**。
     // feature 开着时把按钮清单与 `debug-visible = true` 推下去；关着时每帧推一次

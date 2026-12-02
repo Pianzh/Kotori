@@ -71,6 +71,11 @@ pub(super) struct GamePatch {
     pub(super) expected_root_rules: Option<Vec<crate::config::RootSaveRule>>,
     #[serde(default, deserialize_with = "double_option")]
     pub(super) wine_prefix: Option<Option<PathBuf>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub(super) wine_runtime: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub(super) custom_launcher: Option<Option<PathBuf>>,
+    pub(super) custom_launcher_enabled: Option<bool>,
     /// 自动追踪。旧名字 `watch_only` 仍然收得下(见 `GameConfig::auto_watch`)——
     /// 界面上那只开关改叫「自动追踪」,而配置里曾经叫这个名字。
     #[serde(alias = "watch_only")]
@@ -103,6 +108,10 @@ pub(super) struct NewGame {
     pub(super) game_dir_mount: Option<crate::mount::MountPath>,
     #[serde(default)]
     pub(super) exe_mount: Option<crate::mount::MountPath>,
+    pub(super) wine_runtime: Option<String>,
+    pub(super) custom_launcher: Option<PathBuf>,
+    #[serde(default)]
+    pub(super) custom_launcher_enabled: bool,
 }
 
 /// Tell `null` apart from "key absent" for `Option<Option<T>>` fields.

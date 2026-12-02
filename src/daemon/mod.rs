@@ -30,6 +30,7 @@ mod scale_rpc;
 mod status_rpc;
 mod sync_rpc;
 mod watch;
+mod wine_runtime_rpc;
 use sync_rpc::{ExitUpload, SyncState};
 
 pub use ipc::ensure_running;
@@ -291,15 +292,12 @@ impl Daemon {
                         };
                         let this = this.clone();
                         tokio::spawn(async move {
-                            // 这里是**唯一**把结果说出口的地方（上传本身那一半不打
-                            // 日志，免得同一件事说两遍）：用户搜游戏名就能看到"这一局
-                            // 玩完，存档到底传了没有、为什么没传"，不必去翻设置页。
-                            //
-                            // ⚠ 无论哪种结果都只是 `tracing` 一行：这个任务绝不能把
-                            // 慢网络变成引擎或下一个事件的等待（它本来就 `spawn` 在
-                            // 外面，`Ended` 只是触发器）。
-                            match this.sync_after_game_exit(&game_id).await {
-                                // 成功那半边已经记过分步耗时（`sync_after_game_exit`），
+                            // 在独立任务里上传，结果写到日志，事件接收不等网络。
+                            match this
+                                .sync_after_session_exit(&game_id, Some(&event.session_id))
+                                .await
+                            {
+                                // 退出上传成功后已经记录过耗时，
                                 // 这里不重复。
                                 ExitUpload::Uploaded => {}
                                 ExitUpload::Skipped(refusal) => {
@@ -313,6 +311,14 @@ impl Daemon {
                                     tracing::warn!("{game_id}: 退出后上传失败: {error}");
                                 }
                             }
+                        });
+                    }
+                    Ok(event)
+                        if matches!(event.kind, SessionKind::Failed | SessionKind::Cancelled) =>
+                    {
+                        let this = this.clone();
+                        tokio::spawn(async move {
+                            this.discard_launch_save_root(&event.session_id).await;
                         });
                     }
                     Ok(_) => {}
@@ -394,9 +400,9 @@ impl Daemon {
     ///   会把 CLI 刚加进去的游戏整份覆盖掉。重读失败(用户把文件删了、写坏了)就
     ///   退回内存那一份:那正是"daemon 是唯一写者"时代的行为,不能因为一次读不动
     ///   就让这次改动存不下去。
-    async fn mutate_config<F>(&self, mutate: F) -> Result<Value, String>
+    async fn mutate_config<F, T>(&self, mutate: F) -> Result<T, String>
     where
-        F: FnOnce(&mut Config) -> Result<Value, String>,
+        F: FnOnce(&mut Config) -> Result<T, String>,
     {
         let mut guard = self.config.write().await;
         let path = self.config_path.read().await.clone();
@@ -459,9 +465,7 @@ async fn session_end_signal() -> &'static str {
     "Ctrl-C"
 }
 
-/// 一帧 IPC 请求的上限。正常请求都很小(最大的大概是 `game.update` 带一串存档位置),
-/// 64 KiB 绰绰有余 —— 它挡住的是"灌字节把守护进程撑死"。
-const MAX_FRAME_BYTES: usize = 64 * 1024;
+use crate::rpc::MAX_FRAME_BYTES;
 
 /// 把一条 JSON-RPC 请求压成"方法名 + 参数的键名",**用于日志**。
 ///
@@ -472,7 +476,13 @@ pub(super) fn summarize_request(line: &str) -> String {
         return "<不是合法的 JSON>".to_string();
     };
     let method = value.get("method").and_then(|v| v.as_str()).unwrap_or("?");
-    if matches!(method, "launch.graphics" | "launch.graphics_set") {
+    if matches!(
+        method,
+        "launch.graphics"
+            | "launch.graphics_set"
+            | "launch.graphics_text"
+            | "launch.graphics_text_set"
+    ) {
         return method.to_string();
     }
     let Some(params) = value.get("params").and_then(|v| v.as_object()) else {

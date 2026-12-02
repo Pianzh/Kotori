@@ -12,7 +12,7 @@ export struct GameItem {
     // 缩放倍数,**只有数字**(字体里的 × 天生细,见 UI_GUIDE);没配就是空串,
     // 但列宽靠 min-width 保留,否则这一列为空的行会把按钮列挤错位。
     ratio: string,
-    state: int,
+    state: int, // 0 未运行，1 运行中，2 仅观测，3 等待实际游戏进程
     // 自动追踪开着(见 `GameConfig::auto_watch`)。⚠ 它**不是**「不能启动」——
     // 它只说"别人启动的那一局也要跟",所以按钮文案与它无关。
     auto-watch: bool,

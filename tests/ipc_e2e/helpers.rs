@@ -30,9 +30,12 @@ pub(crate) fn write_script(path: &std::path::Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(path, body).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    warm_up(path, "--kotori-warmup");
+}
 
+pub(crate) fn warm_up(path: &std::path::Path, argument: &str) {
     for _ in 0..200 {
-        match Command::new(path).arg("--kotori-warmup").output() {
+        match Command::new(path).arg(argument).output() {
             Ok(_) => return,
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
                 std::thread::sleep(Duration::from_millis(20));

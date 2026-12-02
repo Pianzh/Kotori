@@ -263,6 +263,7 @@ pub(super) fn settings_page(mut ui: Ui) {
             SessionInfo {
                 session_id: "s1".into(),
                 watch_only: false,
+                waiting_for_game: false,
             },
         );
     });
@@ -293,6 +294,7 @@ pub(super) fn settings_page(mut ui: Ui) {
             SessionInfo {
                 session_id: "s2".into(),
                 watch_only: true,
+                waiting_for_game: false,
             },
         );
     });

@@ -1,0 +1,89 @@
+import { ComboBox } from "std-widgets.slint";
+import { GameLaunchBoard, WineRuntimesBoard } from "../state/launch-board.slint";
+import { Tokens } from "../theme.slint";
+import { Divider } from "../widgets/base.slint";
+import { AccentButton, StdButton } from "../widgets/buttons.slint";
+import { CardRow, Group } from "../widgets/card.slint";
+import { Switch } from "../widgets/controls.slint";
+import { PathField } from "../widgets/path-field.slint";
+
+export component GameLaunchOptions inherits Group {
+    in property <bool> is-windows;
+    in property <bool> saving;
+    in property <bool> browse-enabled;
+    private property <[string]> runtime-ids: GameLaunchBoard.runtime-ids;
+
+    if !root.is-windows : VerticalLayout {
+        CardRow {
+            title: "Wine / Proton 运行时";
+            description: !WineRuntimesBoard.loaded && WineRuntimesBoard.message != ""
+                ? WineRuntimesBoard.message
+                : GameLaunchBoard.show-standard-launch-notes
+                ? "运行时选择仅用于普通启动。自定义启动文件自行决定如何运行游戏。"
+                : "可在设置中登记运行时和更改全局默认项。";
+            if WineRuntimesBoard.loaded : ComboBox {
+                accessible-label: "Wine / Proton 运行时";
+                preferred-width: 240px;
+                model: GameLaunchBoard.runtime-labels;
+                current-index <=> GameLaunchBoard.runtime-index;
+                enabled: !WineRuntimesBoard.busy && !root.saving;
+                selected => {
+                    if self.current-index >= 0 && self.current-index < root.runtime-ids.length {
+                        GameLaunchBoard.choose-runtime(root.runtime-ids[self.current-index]);
+                    }
+                }
+            }
+            if !WineRuntimesBoard.loaded : StdButton {
+                label: WineRuntimesBoard.busy ? "正在读取…" : "读取运行时";
+                button-width: 106px;
+                button-enabled: WineRuntimesBoard.available && !WineRuntimesBoard.busy;
+                clicked => { GameLaunchBoard.load-runtimes(); }
+            }
+        }
+        Divider { }
+    }
+    CardRow {
+        title: "使用自定义启动文件";
+        description: root.is-windows
+            ? "直接执行所选文件。不传参数，不使用缩放。游戏进程仍按实际游戏 exe 跟踪。"
+            : "直接执行所选文件，不传参数，不启用 gamescope 或缩放。游戏进程仍按实际游戏 exe 跟踪。";
+        Switch {
+            checked <=> GameLaunchBoard.launcher-enabled;
+            enabled: !root.saving;
+            toggled => { GameLaunchBoard.toggle-launcher(self.checked); }
+        }
+    }
+    Divider { }
+    CardRow {
+        title: "启动文件";
+        description: "文件类型不限。关闭自定义启动可继续保留文件路径。";
+        PathField {
+            field-width: 300px;
+            field-enabled: !root.saving;
+            text <=> GameLaunchBoard.path;
+            placeholder: "选择文件或填写路径";
+            edited(value) => { GameLaunchBoard.path-edited(value); }
+            browse-enabled: root.browse-enabled && !root.saving;
+            browse-clicked => { GameLaunchBoard.browse(); }
+        }
+    }
+    Divider { }
+    HorizontalLayout {
+        padding: 12px;
+        spacing: 8px;
+        Text {
+            text: GameLaunchBoard.message;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            font-size: 12px;
+            color: GameLaunchBoard.message-ok ? Tokens.ok : Tokens.danger;
+            wrap: word-wrap;
+        }
+        AccentButton {
+            label: "保存启动设置";
+            button-width: 110px;
+            button-enabled: GameLaunchBoard.dirty && !root.saving;
+            clicked => { GameLaunchBoard.save(); }
+        }
+    }
+}

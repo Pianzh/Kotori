@@ -25,6 +25,7 @@ mod environment;
 mod form_msg;
 mod game;
 mod graphics;
+mod launch;
 mod picker;
 mod session;
 mod sync;
@@ -34,6 +35,11 @@ pub use environment::{ConfigSource, WineStatus};
 pub use game::{SavePathDraft, UiGame};
 pub(in crate::ui) use graphics::GraphicsSettings;
 pub(crate) use graphics::GraphicsSnapshot;
+pub use launch::GameLaunchSetup;
+pub(crate) use launch::{GameLaunchEdit, WineRuntimeEdit};
+pub(in crate::ui) use launch::{
+    SYSTEM_WINE, WineRuntime, WineRuntimeCatalog, WineRuntimeForm, WineRuntimeKind,
+};
 pub use picker::ProcessRow;
 pub use session::SessionInfo;
 pub(super) use sync::BackgroundSyncStatus;

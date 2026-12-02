@@ -26,6 +26,7 @@ import { GameSavesGroup } from "game-saves.slint";
 import { GameHeader } from "game-header.slint";
 import { GameActions } from "game-actions.slint";
 import { GameLaunchGroup } from "game-launch.slint";
+import { GameLaunchBoard } from "../state/launch-board.slint";
 import { GameScaleAdvancedGroup, GameScaleGroup } from "game-scale.slint";
 import { GameSyncGroup } from "game-sync.slint";
 import { GameVersionsBoard, GameVersionsPage } from "game-versions.slint";
@@ -235,6 +236,9 @@ export component GameSettingsPage inherits Rectangle {
 
             GameLaunchGroup {
                 revealed: root.revealed;
+                is-windows: root.is-windows;
+                browse-enabled: root.browse-enabled;
+                saving: root.saving;
                 game-direct-launch: root.game-direct-launch;
                 game-auto-watch: root.game-auto-watch;
                 process-name <=> root.process-name;
@@ -250,7 +254,7 @@ export component GameSettingsPage inherits Rectangle {
                 revealed: root.revealed;
                 step: 3;
                 bottom: 8px;
-                SectionTitle { text: "缩放"; }
+                SectionTitle { text: GameLaunchBoard.show-standard-launch-notes ? "缩放（仅普通启动）" : "缩放"; }
             }
             RevealItem {
                 revealed: root.revealed;
@@ -280,7 +284,7 @@ export component GameSettingsPage inherits Rectangle {
                 revealed: root.revealed;
                 step: 5;
                 bottom: 8px;
-                SectionTitle { text: "高级设置"; }
+                SectionTitle { text: GameLaunchBoard.show-standard-launch-notes ? "高级设置（仅普通启动）" : "高级设置"; }
             }
             RevealItem {
                 revealed: root.revealed;
@@ -303,7 +307,7 @@ export component GameSettingsPage inherits Rectangle {
             }
 
             // 旧 iced 版就把这三条写在详情页里,用户看得到的地方不留玄学。
-            RevealItem {
+            if !GameLaunchBoard.show-standard-launch-notes : RevealItem {
                 revealed: root.revealed;
                 step: 5;
                 bottom: 20px;

@@ -50,6 +50,8 @@ pub(super) struct SyncState {
     /// 「本次启动前跟云端对上过账」的账本（PLATFORMS.md §6.6 闸门 b）：退出上传那道闸门与
     /// `sync.status` 都读它（一处记账、两处看同一份）；立/撤的时机写在 [`LaunchSync`] 头上。
     launch_sync: LaunchSync,
+    /// daemon 实际启动的会话使用的存档根，按会话 ID 保存直到它的退出事件。
+    launch_save_roots: Mutex<HashMap<String, crate::wine::SaveRoot>>,
     /// 本机内容值的登记簿（§6.8 A 的横幅要显示"本机 digest 前 8 位"，而 §6.1/§6.4 又要求
     /// 平时绝不读存档内容 —— 所以只有真的算过一次才记在这里，见
     /// [`crate::sync::digest_cache`] 与 `sync_rpc::banner` 的文件头）。
@@ -86,6 +88,7 @@ impl SyncState {
             records: Mutex::new(HashMap::new()),
             ui_revision: Default::default(),
             launch_sync: LaunchSync::new(),
+            launch_save_roots: Mutex::default(),
             digests: crate::sync::digest_cache::DigestCache::new(),
         }
     }

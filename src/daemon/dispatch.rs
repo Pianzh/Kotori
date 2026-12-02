@@ -39,6 +39,7 @@ impl Daemon {
                 | "config.reload"
                 | "config.set_source"
                 | "wine.set_prefix"
+                | "wine.runtime_set"
                 | "game.add"
                 | "game.create"
                 | "game.update"
@@ -134,9 +135,13 @@ impl Daemon {
             }
             "process.list" => respond(id, self.rpc_process_list().await),
             "wine.status" => respond(id, self.rpc_wine_status().await),
+            "wine.runtimes" => rpc_ok(id, self.rpc_wine_runtimes().await),
+            "wine.runtime_set" => self.handle_wine_runtime_set(id, req.params).await,
             "env.report" => respond(id, self.rpc_env_report().await),
             "launch.graphics" => self.handle_graphics_read(id, req.params).await,
             "launch.graphics_set" => self.handle_graphics_set(id, req.params).await,
+            "launch.graphics_text" => self.handle_graphics_text_read(id, req.params).await,
+            "launch.graphics_text_set" => self.handle_graphics_text_set(id, req.params).await,
             #[cfg(unix)]
             "gamescope.status" => respond(id, self.rpc_gamescope_status().await),
             #[cfg(unix)]
@@ -153,6 +158,10 @@ impl Daemon {
             }
 
             "game.list" => respond(id, self.rpc_game_list().await),
+            "game.detail" => match param_str(&req.params, "id") {
+                Ok(game_id) => respond(id, self.rpc_game_detail(game_id).await),
+                Err(e) => rpc_err(id, -32602, e),
+            },
             "game.preview_root_saves" => {
                 match serde_json::from_value::<super::root_save_preview::RootSavePreview>(
                     Value::Object(req.params.unwrap_or_default()),

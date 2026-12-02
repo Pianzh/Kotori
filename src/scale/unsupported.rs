@@ -47,6 +47,9 @@ impl ScaleEngine for UnsupportedScaleEngine {
         if spec.watch_only {
             return direct::start_watch_session(&self.sessions, &self.events, spec).await;
         }
+        if let Some(launcher) = spec.custom_launcher {
+            return super::custom::start(&self.sessions, &self.events, spec, launcher).await;
+        }
         direct::start_direct_session(&self.sessions, &self.events, spec).await
     }
 
@@ -60,6 +63,9 @@ impl ScaleEngine for UnsupportedScaleEngine {
     async fn stop_session(&self, session: &ScaleSession) -> Result<(), ScaleError> {
         if !self.sessions.read().await.contains_key(&session.session_id) {
             return Err(ScaleError::SessionNotFound(session.session_id.clone()));
+        }
+        if let Some(custom) = &session.custom {
+            return custom.stop().await;
         }
 
         // 观测会话里的进程不是我们启动的:对它动手就是越界。删掉会话 = 停止跟随。
@@ -115,6 +121,9 @@ impl ScaleEngine for UnsupportedScaleEngine {
     }
 
     async fn wait_session(&self, session: &ScaleSession) -> Result<(), ScaleError> {
+        if let Some(custom) = &session.custom {
+            return custom.wait().await;
+        }
         loop {
             if self.get_session(&session.session_id).await.is_none() {
                 break;
@@ -167,6 +176,7 @@ mod tests {
             .collect();
 
         let spec = LaunchSpec {
+            custom_launcher: None,
             game_id: "stop-me",
             exe: &cmd,
             args: &args,

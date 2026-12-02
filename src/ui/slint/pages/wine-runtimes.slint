@@ -1,0 +1,150 @@
+import { WineRuntimesBoard } from "../state/launch-board.slint";
+import { Tokens } from "../theme.slint";
+import { Divider } from "../widgets/base.slint";
+import { AccentButton, StdButton } from "../widgets/buttons.slint";
+import { CardRow, Group } from "../widgets/card.slint";
+import { TextField } from "../widgets/controls.slint";
+import { PathField } from "../widgets/path-field.slint";
+
+component RuntimeEditor inherits VerticalLayout {
+    in property <bool> can-write;
+    in property <bool> browse-enabled;
+
+    padding: 16px;
+    spacing: 8px;
+    Text {
+        text: WineRuntimesBoard.editing-existing ? "编辑运行时" : "添加运行时";
+        color: Tokens.text;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        TextField {
+            field-width: 260px;
+            field-enabled: !WineRuntimesBoard.busy;
+            placeholder: "显示名称";
+            text <=> WineRuntimesBoard.name;
+            edited(value) => { WineRuntimesBoard.name-edited(value); }
+        }
+        StdButton {
+            label: WineRuntimesBoard.proton ? "Wine" : "Wine · 已选";
+            button-width: 98px;
+            button-enabled: root.can-write && WineRuntimesBoard.proton;
+            clicked => { WineRuntimesBoard.select-kind(false); }
+        }
+        StdButton {
+            label: WineRuntimesBoard.proton ? "Proton · 已选" : "Proton";
+            button-width: 98px;
+            button-enabled: root.can-write && !WineRuntimesBoard.proton;
+            clicked => { WineRuntimesBoard.select-kind(true); }
+        }
+    }
+    PathField {
+        field-width: 410px;
+        field-enabled: !WineRuntimesBoard.busy;
+        text <=> WineRuntimesBoard.path;
+        placeholder: WineRuntimesBoard.proton ? "Proton 安装目录" : "Wine 可执行文件";
+        edited(value) => { WineRuntimesBoard.path-edited(value); }
+        browse-enabled: root.browse-enabled && root.can-write;
+        browse-clicked => { WineRuntimesBoard.browse(); }
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        StdButton {
+            label: "取消";
+            button-width: 72px;
+            button-enabled: !WineRuntimesBoard.busy;
+            clicked => { WineRuntimesBoard.cancel(); }
+        }
+        AccentButton {
+            label: "保存";
+            button-width: 72px;
+            button-enabled: root.can-write && WineRuntimesBoard.name != "" && WineRuntimesBoard.path != "";
+            clicked => { WineRuntimesBoard.save(); }
+        }
+    }
+}
+
+export component WineRuntimesSettings inherits Group {
+    in property <bool> browse-enabled;
+
+    private property <bool> idle: WineRuntimesBoard.available && !WineRuntimesBoard.busy;
+    private property <bool> can-write: root.idle && WineRuntimesBoard.loaded;
+
+    CardRow {
+        title: "Wine 与 Proton 运行时";
+        description: "全局默认项用于选择「跟随全局」的游戏。";
+        HorizontalLayout {
+            spacing: 8px;
+            StdButton {
+                label: "刷新";
+                button-width: 68px;
+                button-enabled: root.idle;
+                clicked => { WineRuntimesBoard.reload(); }
+            }
+            AccentButton {
+                label: "添加运行时";
+                button-width: 104px;
+                button-enabled: root.can-write && !WineRuntimesBoard.editing;
+                clicked => { WineRuntimesBoard.edit(""); }
+            }
+        }
+    }
+    if WineRuntimesBoard.editing : VerticalLayout {
+        Divider { }
+        RuntimeEditor { can-write: root.can-write; browse-enabled: root.browse-enabled; }
+    }
+    if WineRuntimesBoard.loaded : VerticalLayout {
+        Divider { }
+        CardRow {
+            title: "系统 Wine";
+            description: WineRuntimesBoard.system-default ? "当前全局默认" : "使用系统安装的 Wine";
+            StdButton {
+                label: "设为默认";
+                button-width: 84px;
+                button-enabled: root.can-write && !WineRuntimesBoard.system-default;
+                clicked => { WineRuntimesBoard.choose-default("system"); }
+            }
+        }
+    }
+    for row in WineRuntimesBoard.rows : VerticalLayout {
+        Divider { }
+        CardRow {
+            title: row.name + " · " + row.kind + (row.is-default ? " · 全局默认" : "");
+            description: row.path;
+            HorizontalLayout {
+                spacing: 8px;
+                StdButton {
+                    label: "设为默认";
+                    button-width: 84px;
+                    button-enabled: root.can-write && !row.is-default;
+                    clicked => { WineRuntimesBoard.choose-default(row.id); }
+                }
+                StdButton {
+                    label: "编辑";
+                    button-width: 68px;
+                    button-enabled: root.can-write && !WineRuntimesBoard.editing;
+                    clicked => { WineRuntimesBoard.edit(row.id); }
+                }
+                StdButton {
+                    label: "删除";
+                    button-width: 68px;
+                    button-enabled: root.can-write && !WineRuntimesBoard.editing;
+                    clicked => { WineRuntimesBoard.delete(row.id); }
+                }
+            }
+        }
+    }
+    if WineRuntimesBoard.busy || WineRuntimesBoard.message != "" : VerticalLayout {
+        Divider { }
+        VerticalLayout {
+            padding: 12px;
+            Text {
+                text: WineRuntimesBoard.busy ? "正在处理运行时设置…" : WineRuntimesBoard.message;
+                color: WineRuntimesBoard.busy ? Tokens.text-3 : WineRuntimesBoard.message-ok ? Tokens.ok : Tokens.danger;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

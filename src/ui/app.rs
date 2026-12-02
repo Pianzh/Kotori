@@ -60,6 +60,7 @@ pub struct App {
     pub(super) draft: Option<Draft>,
     pub(super) saving: bool,
     pub(super) saved_msg: Option<String>,
+    pub(super) launch_save_message: Option<FormMsg>,
     /// 那行小字是好事还是坏事(`saved_msg` 光有文字说明不了 —— "猜前缀"那种做法在
     /// 「浏览…」失败这种新消息上就会显示成绿色)。
     pub(super) saved_ok: bool,
@@ -108,6 +109,7 @@ pub struct App {
     /// was already in flight cannot overwrite it.
     pub(super) wine_prefix_dirty: bool,
     pub(super) wine_status: Option<WineStatus>,
+    pub(super) wine_runtime_form: WineRuntimeForm,
     pub(super) wine_msg: Option<String>,
     pub(super) gamescope: GamescopePathForm,
     pub(super) graphics: GraphicsSettings,
@@ -216,6 +218,7 @@ impl App {
                 root_save_request: 0,
                 saving: false,
                 saved_msg: None,
+                launch_save_message: None,
                 saved_ok: true,
                 autosave_generation: 0,
                 save_in_flight: None,
@@ -238,6 +241,7 @@ impl App {
                 wine_prefix_input: String::new(),
                 wine_prefix_dirty: false,
                 wine_status: None,
+                wine_runtime_form: WineRuntimeForm::default(),
                 wine_msg: None,
                 gamescope: GamescopePathForm::default(),
                 graphics: GraphicsSettings::default(),
@@ -367,6 +371,9 @@ impl App {
         let Some(draft) = self.draft.clone() else {
             return Task::none();
         };
+        if scope == SaveScope::Launch && draft.launch_setup == draft.launch_setup_original {
+            return Task::none();
+        }
         let attempt = SaveAttempt { draft, scope };
         if self.save_in_flight.is_some() {
             tracing::debug!("上一笔保存还没回来，这一笔排队等它");
@@ -516,6 +523,9 @@ impl App {
                 "选 wine 目录(prefix)",
                 existing_dir(&self.wine_prefix_input).or_else(|| self.machine_prefix()),
             ),
+            PathTarget::WineRuntime(_) | PathTarget::CustomLauncher(_) => {
+                self.launch_pick_request(target)
+            }
             // 聊天框问的是"程序在哪"，用户给的多半是**目录**（"kopia 进程所在目录"），
             // 所以对话框也按目录来 —— 想指具体某个文件的话，输入框里手打就行。
             PathTarget::RcloneBinary => Request::folder(

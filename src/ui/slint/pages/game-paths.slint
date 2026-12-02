@@ -79,8 +79,8 @@ export component GamePathsGroup inherits VerticalLayout {
             }
             Divider { }
             CardRow {
-                title: "可执行文件";
-                description: "exe 的完整路径。";
+                title: "实际游戏 exe";
+                description: "填写游戏 exe 的完整路径。使用自定义启动文件时，这个路径仍用于跟踪游戏进程。";
                 PathField {
                     field-width: 340px;
                     text <=> root.exe-path;

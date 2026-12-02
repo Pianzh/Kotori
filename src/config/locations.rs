@@ -48,6 +48,23 @@ impl GameConfig {
         Ok(self.exe_path.clone())
     }
 
+    pub fn validate_custom_launcher(&self, exe: &Path) -> Result<Option<&Path>, String> {
+        if !self.custom_launcher_enabled {
+            return Ok(None);
+        }
+        if !exe.is_file() {
+            return Err(format!("实际游戏可执行文件不存在：{}", exe.display()));
+        }
+        let launcher = self
+            .custom_launcher
+            .as_deref()
+            .ok_or_else(|| "请选择自定义启动文件".to_string())?;
+        if !launcher.is_file() {
+            return Err(format!("自定义启动文件不存在：{}", launcher.display()));
+        }
+        Ok(Some(launcher))
+    }
+
     pub fn resolved_game_dir(&self) -> Result<PathBuf, String> {
         self.resolved_game_dir_with(&MountTable::read())
     }
@@ -91,10 +108,11 @@ impl GameConfig {
         }
     }
 
-    pub fn location_view(&self) -> serde_json::Value {
+    pub fn location_view(&self, id: &str) -> serde_json::Value {
         let table = MountTable::read();
         let mut value = serde_json::to_value(self).unwrap_or_default();
         if let Some(map) = value.as_object_mut() {
+            map.insert("id".into(), serde_json::json!(id));
             let dir = self.resolved_game_dir_with(&table);
             let exe = self.resolved_exe_with(&table);
             let error = dir.as_ref().err().or(exe.as_ref().err()).cloned();

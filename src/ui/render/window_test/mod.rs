@@ -18,6 +18,7 @@ mod add;
 mod banner;
 mod cloud;
 mod graphics;
+mod launch;
 mod save_layout;
 mod settings;
 mod versions;
@@ -129,12 +130,13 @@ fn library_and_sync_pages_render_without_a_display() {
     ui.app.search.clear();
     ui.app.launching = Some("demo".into());
     render(&mut ui);
-    for watch_only in [false, true] {
+    for (watch_only, waiting_for_game) in [(false, false), (true, false), (false, true)] {
         ui.app.running.insert(
             "demo".into(),
             SessionInfo {
                 session_id: "s".into(),
                 watch_only,
+                waiting_for_game,
             },
         );
         render(&mut ui);

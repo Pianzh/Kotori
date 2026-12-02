@@ -17,6 +17,7 @@ use crate::config::{Config, GameConfig};
 #[cfg(test)]
 mod path_tests;
 mod paths;
+pub mod runtime;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
@@ -31,6 +32,9 @@ pub enum PrefixSource {
     Game,
     /// `[wine] prefix` in the config.
     Global,
+    /// An independent Proton compatdata directory's `pfx`.
+    #[cfg(unix)]
+    Proton,
     /// `$WINEPREFIX`.
     Environment,
     /// A prefix found inside the game directory (portable repacks).
@@ -46,6 +50,8 @@ impl PrefixSource {
         match self {
             Self::Game => "游戏自身的 wine prefix".to_string(),
             Self::Global => "全局配置的 wine prefix".to_string(),
+            #[cfg(unix)]
+            Self::Proton => "Proton compatdata 的 pfx".to_string(),
             Self::Environment => "环境变量 WINEPREFIX".to_string(),
             Self::Portable(p) => format!("游戏目录内的可携式 prefix（{}）", p.display()),
             Self::Detected(p) => format!("自动探测到 {}", p.display()),
@@ -64,6 +70,10 @@ const KNOWN_PREFIX_DIRS: [&str; 4] = [
 
 /// Resolve the prefix to use for a game, plus where that choice came from.
 pub fn resolve_prefix(game: &GameConfig, config: &Config) -> (PathBuf, PrefixSource) {
+    #[cfg(unix)]
+    if let Some(prefix) = runtime::resolve_prefix_for_game(game, config) {
+        return (prefix, PrefixSource::Proton);
+    }
     resolve_prefix_with(
         game,
         config,

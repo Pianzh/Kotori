@@ -127,6 +127,7 @@ pub(super) async fn load_status(socket: &Path) -> Result<DaemonStatus, String> {
                         .get("watch_only")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
+                    waiting_for_game: session["waiting_for_game"].as_bool().unwrap_or(false),
                 },
             );
         }
@@ -277,6 +278,12 @@ pub(super) async fn save_profile(
 
     if scope == SaveScope::Paths {
         path_params(&draft, &mut params)?;
+    }
+
+    if scope == SaveScope::Launch {
+        draft
+            .launch_setup
+            .append_patch(&draft.launch_setup_original, &mut params);
     }
 
     if scope == SaveScope::Saves && draft.save_paths_changed() {

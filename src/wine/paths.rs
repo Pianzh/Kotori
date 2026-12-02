@@ -32,6 +32,9 @@ pub const TOKENS: [(&str, &str); 5] = [
 pub enum SaveRoot {
     /// Linux, running the game through wine.
     WinePrefix(PathBuf),
+    /// GE-Proton uses `steamuser`, including before its first launch.
+    #[cfg(unix)]
+    ProtonPrefix(PathBuf),
     /// Real Windows: the user profile directory.
     UserProfile(PathBuf),
 }
@@ -47,7 +50,15 @@ impl SaveRoot {
             return (Self::UserProfile(profile), PrefixSource::Default);
         }
         let (prefix, source) = resolve_prefix(game, config);
-        (Self::WinePrefix(prefix), source)
+        (Self::from_prefix(prefix, &source), source)
+    }
+
+    pub(crate) fn from_prefix(prefix: PathBuf, _source: &PrefixSource) -> Self {
+        #[cfg(unix)]
+        if *_source == PrefixSource::Proton {
+            return Self::ProtonPrefix(prefix);
+        }
+        Self::WinePrefix(prefix)
     }
 }
 
@@ -94,6 +105,8 @@ fn resolve_windows_path(root: &SaveRoot, path: &str) -> Result<PathBuf, String> 
         return match root {
             // Inside a prefix every literal drive path is relative to `drive_c`.
             SaveRoot::WinePrefix(prefix) => Ok(join_windows(&prefix.join("drive_c"), rest)),
+            #[cfg(unix)]
+            SaveRoot::ProtonPrefix(prefix) => Ok(join_windows(&prefix.join("drive_c"), rest)),
             // On real Windows only paths inside the user profile are portable;
             // anything else would be a machine-specific absolute path wearing a
             // Windows costume.
@@ -131,6 +144,8 @@ fn resolve_windows_path(root: &SaveRoot, path: &str) -> Result<PathBuf, String> 
     // configuration describe a save location for Linux *and* Windows.
     let user_dir = match root {
         SaveRoot::WinePrefix(prefix) => windows_user_dir(prefix),
+        #[cfg(unix)]
+        SaveRoot::ProtonPrefix(prefix) => prefix.join("drive_c/users/steamuser"),
         SaveRoot::UserProfile(profile) => profile.clone(),
     };
 

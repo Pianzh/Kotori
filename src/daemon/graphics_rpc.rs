@@ -1,4 +1,4 @@
-//! `launch.graphics` 和 `launch.graphics_set`：读取启动环境、逐项修改覆盖。
+//! 启动环境 IPC：旧版逐项读取/修改，以及文本快照与覆盖差异。
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -11,6 +11,8 @@ use crate::graphics;
 
 use super::Daemon;
 use super::protocol::{Reply, respond, rpc_err, rpc_ok};
+
+mod text;
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -31,6 +33,36 @@ enum VariableMode {
     Inherit,
     Set,
     Unset,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum GraphicsTextChange {
+    Gpu { gpu: String },
+    Overrides { baseline: String, draft: String },
+}
+
+enum Change {
+    Gpu(String),
+    Variable {
+        name: String,
+        override_value: Option<EnvironmentOverride>,
+    },
+    Overrides(text::Edits),
+}
+
+enum Snapshot<'a> {
+    Variables(Option<&'a str>),
+    Text,
+}
+
+impl Snapshot<'_> {
+    fn render(self, launch: &LaunchConfig, devices: &[graphics::Device]) -> Value {
+        match self {
+            Self::Variables(reveal) => graphics_snapshot(launch, devices, reveal),
+            Self::Text => text::snapshot(launch, devices),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -58,7 +90,7 @@ impl Daemon {
             Some(Value::String(name)) if params.len() == 1 => Some(name.as_str()),
             _ => return rpc_err(id, -32602, "只接受可选的 reveal 字符串"),
         };
-        rpc_ok(id, self.rpc_graphics(reveal).await)
+        rpc_ok(id, self.rpc_graphics(Snapshot::Variables(reveal)).await)
     }
 
     pub(super) async fn handle_graphics_set(
@@ -76,67 +108,127 @@ impl Daemon {
         {
             return rpc_err(id, -32602, "环境变量名无效，或环境变量值含有 NUL");
         }
-        respond(id, self.rpc_graphics_set(change).await)
+        let change = match change {
+            GraphicsChange::Gpu { gpu } => Change::Gpu(gpu),
+            GraphicsChange::Variable { name, mode, value } => Change::Variable {
+                name,
+                override_value: match mode {
+                    VariableMode::Inherit => None,
+                    VariableMode::Set => Some(EnvironmentOverride::Set(value)),
+                    VariableMode::Unset => Some(EnvironmentOverride::Unset),
+                },
+            },
+        };
+        respond(
+            id,
+            self.rpc_graphics_set(change, Snapshot::Variables(None))
+                .await,
+        )
     }
 
-    async fn rpc_graphics(&self, reveal: Option<&str>) -> Value {
+    pub(super) async fn handle_graphics_text_read(
+        &self,
+        id: Value,
+        params: Option<Map<String, Value>>,
+    ) -> Reply {
+        if params.is_some_and(|params| !params.is_empty()) {
+            return rpc_err(id, -32602, "启动环境文本快照无需参数");
+        }
+        rpc_ok(id, self.rpc_graphics(Snapshot::Text).await)
+    }
+
+    pub(super) async fn handle_graphics_text_set(
+        &self,
+        id: Value,
+        params: Option<Map<String, Value>>,
+    ) -> Reply {
+        let Ok(change) = serde_json::from_value(Value::Object(params.unwrap_or_default())) else {
+            return rpc_err(id, -32602, "只接受 GPU，或同时提供覆盖文本的基线与草稿");
+        };
+        let change = match change {
+            GraphicsTextChange::Gpu { gpu } => Change::Gpu(gpu),
+            GraphicsTextChange::Overrides { baseline, draft } => {
+                match text::Edits::parse(&baseline, &draft) {
+                    Ok(edits) if edits.is_empty() => {
+                        return rpc_ok(id, self.rpc_graphics(Snapshot::Text).await);
+                    }
+                    Ok(edits) => Change::Overrides(edits),
+                    Err(error) => return rpc_err(id, -32602, error),
+                }
+            }
+        };
+        respond(id, self.rpc_graphics_set(change, Snapshot::Text).await)
+    }
+
+    async fn rpc_graphics(&self, snapshot: Snapshot<'_>) -> Value {
         let launch = self.config.read().await.launch.clone();
         let devices = graphics::discover_devices(&launch).await;
-        graphics_snapshot(&launch, &devices, reveal)
+        snapshot.render(&launch, &devices)
     }
 
-    async fn rpc_graphics_set(&self, change: GraphicsChange) -> Result<Value, String> {
+    async fn rpc_graphics_set(
+        &self,
+        change: Change,
+        snapshot: Snapshot<'_>,
+    ) -> Result<Value, String> {
         let change = match change {
-            GraphicsChange::Gpu { gpu } if !gpu.is_empty() => {
-                return self.rpc_graphics_select_gpu(gpu).await;
+            Change::Gpu(gpu) if !gpu.is_empty() => {
+                return self.rpc_graphics_select_gpu(gpu, snapshot).await;
             }
             change => change,
         };
 
-        {
+        let launch = {
             let _foreground = self.background_sync.foreground().await;
             self.mutate_config(|config| {
                 let launch = &mut config.launch;
                 match change {
-                    GraphicsChange::Gpu { .. } => launch.gpu = None,
-                    GraphicsChange::Variable { name, mode, value } => {
+                    Change::Gpu(_) => launch.gpu = None,
+                    Change::Variable {
+                        name,
+                        override_value,
+                    } => {
                         let key = env_key(&name);
                         launch.environment.retain(|name, _| env_key(name) != key);
-                        let override_value = match mode {
-                            VariableMode::Inherit => None,
-                            VariableMode::Set => Some(EnvironmentOverride::Set(value)),
-                            VariableMode::Unset => Some(EnvironmentOverride::Unset),
-                        };
                         if let Some(override_value) = override_value {
                             launch.environment.insert(name, override_value);
                         }
                         launch.validate_environment()?;
                     }
+                    Change::Overrides(edits) => edits.apply(launch)?,
                 }
-                Ok(Value::Null)
+                Ok(launch.clone())
             })
-            .await?;
-        }
+            .await?
+        };
 
         // 驱动路径可能刚改过；用已保存的环境探测，且不占用写锁。
-        Ok(self.rpc_graphics(None).await)
+        let devices = graphics::discover_devices(&launch).await;
+        Ok(snapshot.render(&launch, &devices))
     }
 
-    async fn rpc_graphics_select_gpu(&self, gpu: String) -> Result<Value, String> {
+    async fn rpc_graphics_select_gpu(
+        &self,
+        gpu: String,
+        snapshot: Snapshot<'_>,
+    ) -> Result<Value, String> {
         let launch = self.config.read().await.launch.clone();
         let devices = graphics::discover_devices(&launch).await;
         graphics::validate_gpu(Some(&gpu), &devices)
             .map_err(|_| "无法指定所选 GPU，请刷新后重新选择或使用系统默认 GPU".to_owned())?;
 
-        let _foreground = self.background_sync.foreground().await;
-        self.mutate_config(|config| {
-            if config.launch.environment != launch.environment {
-                return Err("游戏启动环境在显卡探测期间已修改，请刷新后重新选择 GPU".into());
-            }
-            config.launch.gpu = Some(gpu);
-            Ok(graphics_snapshot(&config.launch, &devices, None))
-        })
-        .await
+        let launch = {
+            let _foreground = self.background_sync.foreground().await;
+            self.mutate_config(|config| {
+                if config.launch.environment != launch.environment {
+                    return Err("游戏启动环境在显卡探测期间已修改，请刷新后重新选择 GPU".into());
+                }
+                config.launch.gpu = Some(gpu);
+                Ok(config.launch.clone())
+            })
+            .await?
+        };
+        Ok(snapshot.render(&launch, &devices))
     }
 }
 

@@ -109,6 +109,8 @@ mod tests {
             exe_mount_original: MountRef::default(),
             launch_args: String::new(),
             launch_args_original: String::new(),
+            launch_setup: Default::default(),
+            launch_setup_original: Default::default(),
             save_paths: Vec::new(),
             save_paths_original: Vec::new(),
             root_save_editor: Default::default(),

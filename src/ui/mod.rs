@@ -159,6 +159,7 @@ mod test_support {
             game_dir_mount: MountRef::default(),
             exe_mount: MountRef::default(),
             launch_args: Vec::new(),
+            launch_setup: Default::default(),
             save_paths: Vec::new(),
             auto_watch: false,
             direct_launch: false,

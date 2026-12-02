@@ -142,6 +142,9 @@ fn the_watched_process_name_falls_back_to_the_exe_file_name() {
         launch_args: Vec::new(),
         save_paths: Vec::new(),
         wine_prefix: None,
+        wine_runtime: None,
+        custom_launcher: None,
+        custom_launcher_enabled: false,
         auto_watch: true,
         direct_launch: false,
         process_name: process_name.map(str::to_string),
@@ -279,6 +282,9 @@ fn sample_config() -> Config {
                 ..ScaleProfile::default_for()
             },
             wine_prefix: None,
+            wine_runtime: None,
+            custom_launcher: None,
+            custom_launcher_enabled: false,
             created_at: chrono::Utc::now(),
         },
     );

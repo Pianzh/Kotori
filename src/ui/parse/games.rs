@@ -98,6 +98,7 @@ pub(in crate::ui) fn parse_games(value: &Value) -> Result<Vec<UiGame>, String> {
                     .unwrap_or_default(),
                 exe_mount: g.get("exe_mount").and_then(parse_mount).unwrap_or_default(),
                 launch_args: string_list(g.get("launch_args")),
+                launch_setup: GameLaunchSetup::from_json(g),
                 profile_name: scale
                     .and_then(|s| s.get("name"))
                     .and_then(|v| v.as_str())

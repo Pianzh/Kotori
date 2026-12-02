@@ -8,7 +8,7 @@
 //! Windows 上实测："推出后没有自动上传，需要手动上传"，四条早退路里有一条**连日志都
 //! 没有**）：
 //!
-//! * 从前 [`crate::daemon::Daemon::sync_after_game_exit`] 返回 `()`，于是"开关关着"与
+//! * 从前退出上传返回 `()`，于是"开关关着"与
 //!   "引擎没装"在调用方眼里**一模一样**。手动「立即同步」走的是另一个函数、不受单款
 //!   开关限制，所以用户看到的现象正是"手动能传、自动不传"—— 而没有任何一处说得清原因。
 //! * 更要命的是**测试写不出来**：单测夹具里没有 kopia/rclone 二进制，那个函数**必然**
@@ -18,8 +18,9 @@
 //!
 //! 判据与文案都只在这里一份：`sync.status` 报的是同一个 [`SkipReason`]，日志说的也是它。
 
-use super::SyncConfig;
-use crate::config::Config;
+use super::{Daemon, SaveTarget, SyncConfig};
+use crate::config::{Config, SavePathKind};
+use crate::wine::SaveRoot;
 
 /// 退出后自动上传没跑的原因。
 ///
@@ -38,6 +39,8 @@ pub(in crate::daemon) enum SkipReason {
     NoSavePaths,
     /// 存档位置配了，但**这一刻解析不出来**（盘没插、挂载丢了）。
     LocationsUnresolved,
+    /// 这局实际使用的 Windows 存档根和当前配置已不同。
+    SaveRootChanged,
     /// 配置里根本没有这一款（`Ended` 事件与配置对不上）。
     UnknownGame,
     /// 本次启动前**没能**跟云端对上账（PLATFORMS.md §6.6 闸门 b）。
@@ -60,6 +63,7 @@ impl SkipReason {
             Self::PerGameOff => "per_game_off",
             Self::NoSavePaths => "no_save_paths",
             Self::LocationsUnresolved => "locations_unresolved",
+            Self::SaveRootChanged => "save_root_changed",
             Self::UnknownGame => "unknown_game",
             Self::LaunchSyncNotDone => "launch_sync_not_done",
         }
@@ -96,11 +100,67 @@ pub(in crate::daemon) enum ExitUpload {
     Failed(String),
 }
 
+impl Daemon {
+    pub(in crate::daemon) fn remember_launch_save_root(&self, session_id: &str, root: SaveRoot) {
+        self.sync
+            .launch_save_roots
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned(), root);
+    }
+
+    pub(in crate::daemon) async fn discard_launch_save_root(&self, session_id: &str) {
+        // 自定义启动可能在 game.launch 返回前就失败或取消，等登记完成再移除。
+        let _foreground = self.background_sync.foreground().await;
+        let _ = self.take_launch_save_root(session_id);
+    }
+
+    fn take_launch_save_root(&self, session_id: &str) -> Option<SaveRoot> {
+        self.sync
+            .launch_save_roots
+            .lock()
+            .unwrap()
+            .remove(session_id)
+    }
+
+    pub(super) async fn exit_upload_inputs(
+        &self,
+        game_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<(SyncConfig, String, Vec<SaveTarget>), Refusal> {
+        // game.launch 和退出上传共用 foreground 锁。即使进程立刻退出，这里也会在登记之后读取。
+        let launched = session_id.and_then(|id| self.take_launch_save_root(id));
+        let config = self.config.read().await;
+        let settings =
+            exit_upload_gate(game_id, &config, self.sync.launch_sync.is_settled(game_id))?;
+        let game = &config.games[game_id];
+        let (current_root, _) = SaveRoot::for_platform(game, &config);
+        if launched.as_ref().is_some_and(|root| *root != current_root)
+            && game
+                .save_paths
+                .iter()
+                .any(|save| save.kind == SavePathKind::Windows)
+        {
+            return Err(Refusal::new(
+                SkipReason::SaveRootChanged,
+                format!(
+                    "《{}》本局使用的存档根与当前配置不同，已暂停退出自动上传",
+                    game.name
+                ),
+            ));
+        }
+        let targets =
+            crate::sync::targets_with_root(game, launched.as_ref().unwrap_or(&current_root))
+                .map_err(|error| Refusal::new(SkipReason::LocationsUnresolved, error))?;
+        Ok((settings, game.name.clone(), targets))
+    }
+}
+
 /// 退出后上传在**碰网络之前**要过的那几道闸门；过了就把该用的设置交出去。
 ///
 /// 纯函数：只看 [`Config`] 与调用方递进来的那块牌子（`launch_sync_settled`），不碰引擎、
 /// 不碰云端、不读密钥环。所以每一道闸门都能在单测里单独问出答案（`tests/exit_upload.rs`），
-/// 而 [`crate::daemon::Daemon::sync_after_game_exit`] 与 `sync.status` 报的是同一个
+/// 而 [`crate::daemon::Daemon::sync_after_session_exit`] 与 `sync.status` 报的是同一个
 /// [`SkipReason`] —— 界面说的和日志说的因此不会分叉。
 ///
 /// ⚠ **那块牌子为什么是参数、不是自己去读**（§6.6 闸门 b）：它是**会话里**的事
@@ -119,7 +179,7 @@ pub(in crate::daemon) fn exit_upload_gate(
             "云同步总开关关着（设置页「连接与保留」）",
         ));
     }
-    // ⚠ 顺序刻意与 [`crate::daemon::Daemon::sync_after_game_exit`] 从前的样子一致：先是
+    // ⚠ 顺序刻意与过去的退出上传一致：先是
     //   这一款的开关，再是存档位置。换人读日志时，"报了存档位置没填"却"开关其实是关着的"
     //   那才是真的误导。
     let Some(game) = config.games.get(game_id) else {

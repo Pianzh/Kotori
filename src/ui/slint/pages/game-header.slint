@@ -54,9 +54,10 @@ export component GameHeader inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
                         Text {
-                            text: root.game.state == 1 ? "● 运行中" : (root.game.state == 2 ? "● 仅观测" : "未运行");
+                            text: root.game.state == 3 ? "● 启动器已执行，等待实际游戏 exe"
+                                : root.game.state == 1 ? "● 运行中" : (root.game.state == 2 ? "● 仅观测" : "未运行");
                             font-size: 12px;
-                            color: root.game.state == 1 ? Tokens.ok : (root.game.state == 2 ? Tokens.warn : Tokens.text-3);
+                            color: root.game.state == 1 ? Tokens.ok : (root.game.state >= 2 ? Tokens.warn : Tokens.text-3);
                         }
                     }
 

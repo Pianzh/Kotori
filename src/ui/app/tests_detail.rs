@@ -3,6 +3,74 @@
 use super::*;
 use crate::ui::test_support::{sync_payload, sync_status_fixture, ui_game};
 
+#[test]
+fn custom_launcher_pick_is_an_unfiltered_file_and_edits_only_the_current_game_draft() {
+    let (mut app, _) = App::new();
+    app.games = vec![ui_game()];
+    app.update(Message::GameSelected("demo".into()));
+    let pick = PathTarget::CustomLauncher(app.refresh.view_generation);
+    assert_eq!(app.pick_request(pick).want, crate::picker::Want::File);
+    app.apply_picked_path(pick, Path::new("/games/demo/start.cmd"));
+    app.update(Message::GameLaunchEdit(
+        GameLaunchEdit::CustomLauncherEnabled(true),
+    ));
+    let draft = app.draft.as_ref().unwrap();
+    assert_eq!(draft.launch_setup.custom_launcher, "/games/demo/start.cmd");
+    assert!(draft.launch_setup.custom_launcher_enabled);
+    assert_eq!(draft.exe, ui_game().exe);
+    assert!(app.save_in_flight.is_none());
+    app.update(Message::SaveGroup(SaveScope::Launch));
+    assert_eq!(
+        app.save_in_flight.as_ref().unwrap().scope,
+        SaveScope::Launch
+    );
+
+    app.update(Message::BackToList);
+    app.update(Message::GameSelected("demo".into()));
+    app.apply_picked_path(pick, Path::new("/games/stale.sh"));
+    assert!(
+        app.draft
+            .as_ref()
+            .unwrap()
+            .launch_setup
+            .custom_launcher
+            .is_empty()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn wine_runtime_picker_switches_from_file_to_directory_and_ignores_old_dialogs() {
+    use crate::picker::Want;
+
+    let (mut app, _) = App::new();
+    app.tab = Tab::Settings;
+    app.wine_runtime_form.catalog = Some(WineRuntimeCatalog::default());
+    app.update(Message::WineRuntimeEdit(WineRuntimeEdit::Open(
+        String::new(),
+    )));
+    let wine = PathTarget::WineRuntime(app.wine_runtime_form.editor_generation);
+    assert_eq!(app.pick_request(wine).want, Want::File);
+
+    app.update(Message::WineRuntimeEdit(WineRuntimeEdit::Kind(true)));
+    let proton = PathTarget::WineRuntime(app.wine_runtime_form.editor_generation);
+    assert_eq!(app.pick_request(proton).want, Want::Folder);
+    app.apply_picked_path(wine, Path::new("/old/wine"));
+    assert!(
+        app.wine_runtime_form
+            .draft
+            .as_ref()
+            .unwrap()
+            .path
+            .is_empty()
+    );
+    app.apply_picked_path(proton, Path::new("/new/Proton"));
+    let draft = app.wine_runtime_form.draft.unwrap();
+    assert_eq!(draft.path, "/new/Proton");
+    assert_eq!(draft.save_params()["kind"], "proton");
+    assert!(!draft.save_params().contains_key("id"));
+}
+
 /// 「浏览…」挑回来的路径要落到**它自己那个**目标上,并且该自动保存的立刻挂上。
 ///
 /// 串了目标的话,用户会在另一个框里看到刚挑的路径 —— 而那种错误在编译期完全看不出来。

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use tokio::sync::{RwLock, broadcast};
 
-use crate::util::executor::find_binary;
+use std::ffi::OsString;
 
 use super::{ActionOutcome, AppliedAction, ApplyError, describe, wants};
 use crate::scale::args::build_gamescope_launch_args;
@@ -42,7 +42,6 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// `sessions` only stores session metadata; the live `Child` is owned by a
 /// spawned watcher task that reaps it on exit, preventing zombie accumulation.
 pub struct GamescopeScaleEngine {
-    pub(super) wine_path: String,
     pub(super) sessions: Arc<RwLock<HashMap<String, ScaleSession>>>,
     /// Lifecycle notifications for whoever wants to react to them (save sync).
     pub(super) events: broadcast::Sender<SessionEvent>,
@@ -50,12 +49,7 @@ pub struct GamescopeScaleEngine {
 
 impl GamescopeScaleEngine {
     pub fn new() -> Self {
-        let wine_path = find_binary("wine")
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| "wine".to_string());
-
         Self {
-            wine_path,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             events: broadcast::channel(EVENT_BUFFER).0,
         }
@@ -72,12 +66,26 @@ impl GamescopeScaleEngine {
     }
 
     /// Wrap a game command so it runs inside gamescope via `gamescope <args> -- wine game.exe`.
-    pub(super) fn compose_command(&self, spec: &LaunchSpec<'_>, screen: (u32, u32)) -> Vec<String> {
-        let mut game_cmd = vec![self.wine_path.clone(), spec.exe.to_string()];
-        game_cmd.extend(spec.args.iter().cloned());
-
+    pub(super) fn compose_command(
+        &self,
+        spec: &LaunchSpec<'_>,
+        screen: (u32, u32),
+    ) -> Vec<OsString> {
         let preference = spec.environment.and_then(|env| env.gamescope_preference());
-        build_gamescope_launch_args(spec.profile, screen, &game_cmd, preference)
+        let mut args: Vec<OsString> =
+            build_gamescope_launch_args(spec.profile, screen, &[], preference)
+                .into_iter()
+                .map(OsString::from)
+                .collect();
+        if let Some(runtime) = spec.runtime {
+            args.push(runtime.program.as_os_str().to_owned());
+            args.extend(runtime.args.iter().cloned());
+        } else {
+            args.push("wine".into());
+        }
+        args.push(spec.exe.into());
+        args.extend(spec.args.iter().map(OsString::from));
+        args
     }
 
     /// The settings gamescope is actually running with, as far as anyone can tell.
@@ -89,7 +97,7 @@ impl GamescopeScaleEngine {
     pub async fn live_settings(&self, session: &ScaleSession) -> Option<Settings> {
         // 自由参数模式下档案里那个算法**没有**发给 gamescope:回退到它等于报一个
         // 从来没存在过的状态。`None` 才是实话 —— "这一局不归我们管"。
-        if session.profile.free_form() {
+        if session.direct || session.profile.free_form() {
             return None;
         }
         let pid = session.gamescope_pid?;
@@ -186,9 +194,6 @@ impl GamescopeScaleEngine {
             .collect();
         let mut outcome = ActionOutcome::default();
         for session in sessions {
-            let Some(pid) = session.gamescope_pid else {
-                continue;
-            };
             // 直接启动的会话没有 gamescope:滤镜是 gamescope 的 X 属性,窗口尺寸
             // 是合成器的事,这里什么都没有。如实说"没动"。
             if session.direct {
@@ -198,6 +203,9 @@ impl GamescopeScaleEngine {
                 ));
                 continue;
             }
+            let Some(pid) = session.gamescope_pid else {
+                continue;
+            };
             // 用户自己写了 gamescope 参数:运行时动作往 gamescope 的 Xwayland 属性里
             // 写滤镜与缩放,会当场盖掉他写下的 `-F`/`-S` —— 那正是他明确关掉的东西
             // (见 `ScaleProfile::free_form`)。如实说"没动",而不是假装成功。

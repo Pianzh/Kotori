@@ -53,6 +53,14 @@ impl SaveTarget {
 /// cannot be resolved, or that resolves to the filesystem root (which would
 /// mean "upload the whole disk"), aborts the whole game.
 pub fn targets(game: &GameConfig, config: &Config) -> Result<Vec<SaveTarget>, String> {
+    let (root, _) = crate::wine::SaveRoot::for_platform(game, config);
+    targets_with_root(game, &root)
+}
+
+pub(crate) fn targets_with_root(
+    game: &GameConfig,
+    root: &crate::wine::SaveRoot,
+) -> Result<Vec<SaveTarget>, String> {
     let has_whitelist = game
         .save_paths
         .iter()
@@ -60,7 +68,6 @@ pub fn targets(game: &GameConfig, config: &Config) -> Result<Vec<SaveTarget>, St
     if has_whitelist && game.save_paths.len() != 1 {
         return Err("根目录白名单模式只能有一个存档位置".into());
     }
-    let (root, _) = crate::wine::SaveRoot::for_platform(game, config);
     let game_dir = if has_whitelist
         || game
             .save_paths
@@ -74,7 +81,7 @@ pub fn targets(game: &GameConfig, config: &Config) -> Result<Vec<SaveTarget>, St
 
     let mut targets = Vec::with_capacity(game.save_paths.len());
     for save in &game.save_paths {
-        let local = crate::wine::resolve_save_path(&root, &game_dir, save)?;
+        let local = crate::wine::resolve_save_path(root, &game_dir, save)?;
         if local.as_os_str().is_empty() {
             return Err(format!("存档位置「{}」解析为空路径", save.path));
         }
@@ -150,6 +157,9 @@ mod tests {
                 SavePath::inferred("%APPDATA%\\Demo\\save"),
             ],
             wine_prefix: None,
+            wine_runtime: None,
+            custom_launcher: None,
+            custom_launcher_enabled: false,
             auto_watch: false,
             direct_launch: false,
             process_name: None,
@@ -197,6 +207,9 @@ mod tests {
             // A typo here would mean "upload the whole disk".
             save_paths: vec![SavePath::new(SavePathKind::Absolute, "/")],
             wine_prefix: None,
+            wine_runtime: None,
+            custom_launcher: None,
+            custom_launcher_enabled: false,
             auto_watch: false,
             direct_launch: false,
             process_name: None,
@@ -232,6 +245,9 @@ mod tests {
                 SavePath::new(SavePathKind::Relative, "a_b"),
             ],
             wine_prefix: None,
+            wine_runtime: None,
+            custom_launcher: None,
+            custom_launcher_enabled: false,
             auto_watch: false,
             direct_launch: false,
             process_name: None,

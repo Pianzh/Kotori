@@ -18,12 +18,9 @@ use tokio::sync::{RwLock, broadcast};
 
 use super::{LaunchSpec, ScaleError, ScaleSession, SessionEvent, SessionKind};
 use crate::process;
-// wine 那套只在 unix 侧:Windows 的直启是裸 exe,没有"我们启动的是哪个 wine"这件事。
-#[cfg(unix)]
-use crate::util::executor::find_binary;
 
-type Sessions = Arc<RwLock<HashMap<String, ScaleSession>>>;
-type Events = broadcast::Sender<SessionEvent>;
+pub(super) type Sessions = Arc<RwLock<HashMap<String, ScaleSession>>>;
+pub(super) type Events = broadcast::Sender<SessionEvent>;
 
 /// 这一局跟着**谁**。
 ///
@@ -109,26 +106,21 @@ pub(super) async fn start_watch_session(
         output_size: (0, 0),
         // Nothing was launched, so there is no prefix of ours to close.
         wine_prefix: None,
+        #[cfg(unix)]
+        wineserver: None,
         watch_only: true,
         direct: false,
+        custom: None,
     };
 
-    register(sessions, events, &session).await;
+    register(&mut *sessions.write().await, events, &session);
     tracing::info!(
         "watching for process {} (session {})",
         follow.label(),
         session.session_id
     );
 
-    spawn_watch_task(
-        sessions.clone(),
-        events.clone(),
-        session.session_id.clone(),
-        session.game_id.clone(),
-        follow,
-        None,
-        None,
-    );
+    spawn_watch_task(sessions.clone(), events.clone(), &session, follow, None);
     Ok(session)
 }
 
@@ -138,11 +130,6 @@ pub(super) async fn start_direct_session(
     events: &Events,
     spec: &LaunchSpec<'_>,
 ) -> Result<ScaleSession, ScaleError> {
-    #[cfg(unix)]
-    if find_binary("wine").is_none() {
-        return Err(ScaleError::WineNotFound);
-    }
-
     // The process that *is* the game: wine rewrites `argv[0]`, so the exe's
     // own file name is what matches it — unless the config names the process.
     let name = spec
@@ -175,7 +162,9 @@ pub(super) async fn start_direct_session(
         log.attach(&mut command);
     }
 
-    let mut child = command.spawn().map_err(spawn_error)?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| ScaleError::StartFailed(e.to_string()))?;
     drop(command);
 
     // Catch "exited immediately" (bad path, missing DLL, ...) instead of
@@ -214,8 +203,10 @@ pub(super) async fn start_direct_session(
     // 把这个 prefix 记进数据目录:万一这一局之后我们没机会收尾,下一个 daemon
     // 至少能在关机时把它关干净(见 `wine_prefixes`)。
     #[cfg(unix)]
+    let wineserver = spec.runtime.map(|runtime| runtime.wineserver.clone());
+    #[cfg(unix)]
     if let Some(prefix) = spec.wine_prefix {
-        crate::wine_prefixes::record(prefix);
+        crate::wine_prefixes::record(prefix, wineserver.as_deref());
     }
 
     let session = ScaleSession {
@@ -238,20 +229,21 @@ pub(super) async fn start_direct_session(
         } else {
             None
         },
+        #[cfg(unix)]
+        wineserver,
         watch_only: false,
         direct: true,
+        custom: None,
     };
 
-    register(sessions, events, &session).await;
+    register(&mut *sessions.write().await, events, &session);
 
     spawn_watch_task(
         sessions.clone(),
         events.clone(),
-        session.session_id.clone(),
-        session.game_id.clone(),
+        &session,
         Follow::Name(name.clone().unwrap_or_default()),
         Some(child),
-        session.wine_prefix.clone(),
     );
     Ok(session)
 }
@@ -261,10 +253,13 @@ pub(super) async fn start_direct_session(
 fn build_command(spec: &LaunchSpec<'_>, cwd: &Path) -> Command {
     #[cfg(unix)]
     let mut command = {
-        let wine = find_binary("wine")
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| "wine".to_string());
+        let wine = spec
+            .runtime
+            .map_or_else(|| Path::new("wine"), |r| r.program.as_path());
         let mut command = Command::new(wine);
+        if let Some(runtime) = spec.runtime {
+            command.args(&runtime.args);
+        }
         command.arg(spec.exe).args(spec.args).current_dir(cwd);
         if let Some(prefix) = spec.wine_prefix {
             command.env("WINEPREFIX", prefix);
@@ -280,28 +275,19 @@ fn build_command(spec: &LaunchSpec<'_>, cwd: &Path) -> Command {
     if let Some(environment) = spec.environment {
         environment.apply(&mut command);
     }
+    #[cfg(unix)]
+    if let Some(runtime) = spec.runtime {
+        command.envs(&runtime.environment);
+    }
     command
 }
 
-#[cfg(unix)]
-fn spawn_error(e: std::io::Error) -> ScaleError {
-    // wine 不在是最常见的那种失败,给一条说得清的。
-    if find_binary("wine").is_none() {
-        return ScaleError::WineNotFound;
-    }
-    ScaleError::StartFailed(format!("{e}"))
-}
-
-#[cfg(windows)]
-fn spawn_error(e: std::io::Error) -> ScaleError {
-    ScaleError::StartFailed(format!("{e}"))
-}
-
-async fn register(sessions: &Sessions, events: &Events, session: &ScaleSession) {
-    sessions
-        .write()
-        .await
-        .insert(session.session_id.clone(), session.clone());
+pub(super) fn register(
+    sessions: &mut HashMap<String, ScaleSession>,
+    events: &Events,
+    session: &ScaleSession,
+) {
+    sessions.insert(session.session_id.clone(), session.clone());
     // A send error only means "no subscribers", which is fine.
     let _ = events.send(SessionEvent {
         session_id: session.session_id.clone(),
@@ -327,22 +313,19 @@ async fn register(sessions: &Sessions, events: &Events, session: &ScaleSession) 
 /// (Windows 上没有 gamescope,每个游戏都走直启,整条链因此是断的)。**没有"等出现"
 /// 就没有这条分支**,这也是它现在敢删掉的理由:观测会话的发起人已经确认过它活着。
 ///
-/// `prefix` 是这一局用的 wine prefix(观测恒为 `None`):游戏都走光之后关掉
-/// wine 的那摊,否则 `winedevice.exe` 会把一次注销拖成 90 秒。
+/// 游戏都走光之后，用会话保留的 prefix 和 wineserver 收尾。
 fn spawn_watch_task(
     sessions: Sessions,
     events: Events,
-    sid: String,
-    game_id: Option<String>,
+    session: &ScaleSession,
     follow: Follow,
     child: Option<tokio::process::Child>,
-    prefix: Option<PathBuf>,
 ) {
+    let sid = session.session_id.clone();
+    let game_id = session.game_id.clone();
+    #[cfg(unix)]
+    let session = session.clone();
     tokio::spawn(async move {
-        // 这个 prefix 只有 unix 侧收尾时用(`close_wine_unshared`)——Windows 上游戏是我们
-        // 直接 spawn 的,没有 wine 那一摊要关,参数因此在那一边"没人读"。
-        #[cfg(not(unix))]
-        let _ = prefix;
         if let Some(mut child) = child {
             match child.wait().await {
                 Ok(status) => {
@@ -377,8 +360,7 @@ fn spawn_watch_task(
         // `None`(观测会话)时它什么都不做:那是用户自己的 prefix,关不得。
         // ⚠ 只关**没有别的会话在用**的 prefix(BUG-22),理由见 `close_wine_unshared`。
         #[cfg(unix)]
-        super::teardown::close_wine_unshared(&sessions, prefix.as_deref(), Some(sid.as_str()))
-            .await;
+        super::teardown::close_wine_unshared(&sessions, &session).await;
         let _ = events.send(SessionEvent {
             session_id: sid,
             game_id,
@@ -409,6 +391,9 @@ mod tests {
         let environment = LaunchEnvironment::prepare(&config, true, &[]).unwrap();
         let profile = ScaleProfile::default_for();
         let spec = LaunchSpec {
+            custom_launcher: None,
+            #[cfg(unix)]
+            runtime: None,
             #[cfg(unix)]
             launch_log: None,
             game_id: "test",

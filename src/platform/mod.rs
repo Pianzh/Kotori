@@ -29,6 +29,8 @@ pub(super) const MIN_GAMESCOPE: (u32, u32) = (3, 16);
 
 mod distro;
 mod probes;
+#[cfg(unix)]
+mod wine_runtime;
 
 /// 这一项是"没有它就不行",还是"没有它也能用,只是退化成别的样子"。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -199,7 +201,8 @@ pub const fn platform() -> &'static str {
 /// 外部程序的探测尊重设置页里填的程序位置。
 pub async fn report(
     settings: &crate::config::SyncConfig,
-    gamescope_path: Option<&std::path::Path>,
+    launch: &crate::config::LaunchConfig,
+    wine: &crate::config::WineConfig,
 ) -> Report {
     let distro = Distro::detect();
 
@@ -216,8 +219,8 @@ pub async fn report(
     // **整个不报**,而不是把结论改成「缺失」。三个平台各有各的清单,不做交集。
     #[cfg(unix)]
     let checks = vec![
-        probes::gamescope(&distro, gamescope_path).await,
-        probes::wine(&distro).await,
+        probes::gamescope(&distro, launch.gamescope_path.as_deref()).await,
+        wine_runtime::check(&distro, launch, wine).await,
         probes::rclone(&distro, &settings.rclone_binary, rclone_level).await,
         probes::kopia(&distro, &settings.kopia_binary).await,
         probes::file_dialog(&distro).await,
@@ -228,7 +231,7 @@ pub async fn report(
 
     #[cfg(windows)]
     let checks = {
-        let _ = gamescope_path;
+        let _ = (launch, wine);
         vec![
             probes::rclone(&distro, &settings.rclone_binary, rclone_level).await,
             probes::kopia(&distro, &settings.kopia_binary).await,

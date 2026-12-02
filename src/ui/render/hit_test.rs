@@ -20,7 +20,7 @@ use super::*;
 use crate::ui::test_support::ui_game;
 
 /// 在窗口坐标上真按一下(按下 + 抬起,和鼠标点击同一条路径)。
-fn click(window: &AppWindow, position: LogicalPosition) {
+pub(super) fn click(window: &AppWindow, position: LogicalPosition) {
     let surface = window.window();
     surface.dispatch_event(WindowEvent::PointerMoved { position });
     surface.dispatch_event(WindowEvent::PointerPressed {

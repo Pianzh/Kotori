@@ -11,6 +11,7 @@
 
 use super::*;
 use crate::ui::message::ConflictAction;
+mod launch;
 
 /// 单行输入框里的文本清洗 —— 与 `controls.slint` 里那段"粘贴带换行会让文字向下偏移"
 /// 的注释成对。
@@ -93,6 +94,7 @@ fn save_kind_at(index: i32) -> String {
 
 pub(super) fn install_callbacks(window: &AppWindow) {
     super::log_viewer::install(window);
+    launch::install(window);
     // ── 外壳 ──────────────────────────────────────────────────────────────
     window.on_tab_changed(|index| dispatch(Message::TabChanged(tab_at(index))));
 
@@ -364,15 +366,12 @@ pub(super) fn install_callbacks(window: &AppWindow) {
     let graphics = window.global::<GraphicsBoard>();
     graphics.on_reload(|| dispatch(Message::GraphicsReload));
     graphics.on_save_gpu(|id| dispatch(Message::GraphicsGpu(id.to_string())));
-    graphics.on_save_variable(|name, mode, value| {
-        dispatch(Message::GraphicsVariable(
-            name.to_string(),
-            mode.to_string(),
-            value.to_string(),
+    graphics.on_save_overrides(|baseline, draft| {
+        dispatch(Message::GraphicsOverrides(
+            baseline.to_string(),
+            draft.to_string(),
         ));
     });
-    graphics.on_reveal(|name| dispatch(Message::GraphicsReveal(name.to_string())));
-    graphics.on_matches_name(|name, query| name.to_lowercase().contains(&query.to_lowercase()));
     // 「重新检查」只是让 daemon 再探一遍;探测本身在 `crate::platform`。
     window.on_env_reload(|| dispatch(Message::EnvironmentReload));
     window.on_config_source_picked(|portable| dispatch(Message::ConfigSourcePicked(portable)));

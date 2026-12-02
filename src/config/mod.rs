@@ -12,6 +12,7 @@ mod lock;
 mod paths;
 mod profile;
 mod sync;
+mod wine_runtime;
 
 pub use launch::EnvironmentOverride;
 pub use lock::ConfigLock;
@@ -33,6 +34,7 @@ pub use profile::{FALLBACK_OUTPUT_HEIGHT, FALLBACK_OUTPUT_WIDTH, ScaleAlgorithm,
 #[cfg(unix)]
 pub use profile::MAX_SHARPNESS;
 pub use sync::{CredentialStorage, DEFAULT_SYNC_BUCKET, SyncConfig, SyncEngine};
+pub use wine_runtime::{SYSTEM_WINE_RUNTIME, WineConfig, WineRuntime, WineRuntimeKind};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -68,15 +70,6 @@ pub struct DaemonConfig {
     /// 缺省 `None` = 还没同步过。
     #[serde(default)]
     pub machine_id: Option<String>,
-}
-
-/// Machine-wide wine settings shared by all games.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct WineConfig {
-    /// Wine prefix used when a game does not name its own. `None` means
-    /// "auto-detect" (see [`crate::wine::resolve_prefix`]).
-    #[serde(default)]
-    pub prefix: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -171,6 +164,13 @@ pub struct GameConfig {
     /// Per-game wine prefix; overrides the global [`WineConfig::prefix`].
     #[serde(default)]
     pub wine_prefix: Option<PathBuf>,
+    /// None follows the machine default. `system` explicitly selects system Wine.
+    #[serde(default)]
+    pub wine_runtime: Option<String>,
+    #[serde(default)]
+    pub custom_launcher: Option<PathBuf>,
+    #[serde(default)]
+    pub custom_launcher_enabled: bool,
     /// 自动追踪:游戏**不必**由 kotori 启动。只要它的进程出现(自己双击、Steam、
     /// 启动器拉起来的都算),kotori 就跟着记一局,游戏退出后照常上传存档。
     ///

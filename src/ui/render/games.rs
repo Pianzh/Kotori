@@ -57,11 +57,10 @@ fn library_empty(app: &App, visible: usize) -> String {
         String::new()
     }
 }
-/// One library row. `state` is 0 未运行 / 1 运行中 / 2 仅观测 —— 最后一个说的是
-/// **正在被跟的那一局**(会话本身只盯进程),与"这一款配了自动追踪"是两件事
-/// (后者是 `auto_watch`,见 `GameItem::auto_watch`)。
+/// 游戏库与详情共享会话状态。等待实际游戏进程的启动器已有会话，可以停止。
 pub(super) fn game_item(game: &UiGame, app: &App) -> GameItem {
     let state = match app.running.get(&game.id) {
+        Some(session) if session.waiting_for_game => 3,
         Some(session) if session.watch_only => 2,
         Some(_) => 1,
         None => 0,
@@ -70,10 +69,14 @@ pub(super) fn game_item(game: &UiGame, app: &App) -> GameItem {
         id: game.id.clone().into(),
         name: game.name.clone().into(),
         exe: game.exe.clone().into(),
-        ratio: ratio_label(game.scale_ratio).into(),
+        ratio: if game.launch_setup.custom_launcher_enabled {
+            Default::default()
+        } else {
+            ratio_label(game.scale_ratio).into()
+        },
         state,
         auto_watch: game.auto_watch,
-        launching: app.launching.as_deref() == Some(game.id.as_str()),
+        launching: state == 0 && app.launching.as_deref() == Some(game.id.as_str()),
         process: game.process_name.clone().into(),
     }
 }
@@ -103,6 +106,7 @@ mod tests {
             SessionInfo {
                 session_id: "s1".into(),
                 watch_only: true,
+                waiting_for_game: false,
             },
         );
         assert_eq!(game_item(&configured, &app).state, 2);
@@ -112,12 +116,36 @@ mod tests {
             SessionInfo {
                 session_id: "s2".into(),
                 watch_only: false,
+                waiting_for_game: false,
             },
         );
         assert_eq!(game_item(&game, &app).state, 1);
 
         app.launching = Some(game.id.clone());
+        app.running.remove(&game.id);
         assert!(game_item(&game, &app).launching);
+
+        app.running.insert(
+            game.id.clone(),
+            SessionInfo {
+                session_id: "s3".into(),
+                watch_only: false,
+                waiting_for_game: true,
+            },
+        );
+        let pending = game_item(&game, &app);
+        assert_eq!(pending.state, 3);
+        assert!(!pending.launching);
+        assert!(
+            app.update(Message::ToggleRun(game.id.clone()))
+                .into_effects()
+                .is_empty()
+        );
+        assert!(app.confirm_stop);
+        assert_eq!(
+            app.update(Message::ToggleRun(game.id)).into_effects().len(),
+            1
+        );
     }
     #[test]
     fn the_ratio_column_shows_digits_and_nothing_else() {

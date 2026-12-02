@@ -130,6 +130,16 @@ fn defaults(direct: bool) -> BTreeMap<String, EnvironmentOverride> {
 }
 
 impl LaunchEnvironment {
+    /// 外部启动器自行决定如何运行游戏，沿用用户保存的子进程环境覆盖。
+    pub fn custom_launcher(config: &LaunchConfig) -> Result<Self, String> {
+        config.validate_environment()?;
+        Ok(Self {
+            overrides: config.environment.clone(),
+            #[cfg(target_os = "linux")]
+            gpu: None,
+        })
+    }
+
     pub fn prepare(
         config: &LaunchConfig,
         direct: bool,

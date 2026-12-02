@@ -37,6 +37,7 @@ use crate::sync::baseline::{self, Baseline};
 use crate::sync::decision::{self, ConflictKind, Decision, LocalState};
 use crate::sync::root_scope::RootScope;
 use crate::sync::runner::{GameOutcome, PullResult};
+use crate::wine::SaveRoot;
 
 /// 「本次启动前**真的**跟云端对上过账了」的账本（§6.6 闸门 b）。
 ///
@@ -112,30 +113,33 @@ impl Daemon {
     /// 没配存档位置、配置里没有它）—— 那些情况退出上传那边也各有一道自己的闸门。
     ///
     /// ⚠ 失败**绝不拦住启动**（用户要的是玩游戏）：每一种结论都变成回话里的一句话。
-    pub(in crate::daemon) async fn sync_pull_before_launch(&self, game_id: &str) -> Option<Value> {
+    pub(in crate::daemon) async fn sync_pull_before_launch(
+        &self,
+        game_id: &str,
+        save_root: Option<&SaveRoot>,
+    ) -> Option<Value> {
         // 每一次启动都**重新对账**：上一次那一局的牌子不能替这一局作证。
         self.sync.launch_sync.forget(game_id);
 
-        let settings = {
+        let (settings, name, targets) = {
             let config = self.config.read().await;
-            if !config.sync.enabled {
-                return None;
-            }
             let game = config.games.get(game_id)?;
-            if game.save_paths.is_empty() {
+            if !config.sync.enabled || game.save_paths.is_empty() {
                 return None;
             }
-            // 这一款的开关关着 ⇒ **不自动取回**。手动「取回存档」是用户自己按的，
-            // 走的是另一条路（`rpc_sync_restore`），不受这个开关限制。
             if !game.sync_enabled {
                 tracing::debug!("{game_id}: 这一款的云同步开关关着，启动前不取回");
                 return None;
             }
-            config.sync.clone()
+            let targets = match save_root {
+                Some(root) => crate::sync::targets_with_root(game, root),
+                None => crate::sync::targets(game, &config),
+            };
+            (config.sync.clone(), game.name.clone(), targets)
         };
 
-        let (name, targets) = match self.sync_targets(game_id).await {
-            Ok(pair) => pair,
+        let targets = match targets {
+            Ok(targets) => targets,
             Err(error) => return Some(LaunchReport::unsettled("no_sync", error).json(game_id)),
         };
 

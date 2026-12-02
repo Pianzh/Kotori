@@ -355,7 +355,7 @@ async fn a_launch_with_sync_off_does_not_touch_the_network() {
     config.sync.enabled = false;
     let daemon = Daemon::with_keyring(config, fake.keyring());
     assert!(
-        daemon.sync_pull_before_launch("demo").await.is_none(),
+        daemon.sync_pull_before_launch("demo", None).await.is_none(),
         "nothing to do, and nothing to report"
     );
 }
@@ -368,7 +368,7 @@ async fn a_launch_never_fails_because_sync_is_broken() {
     // Sync is on but nothing is set up and there is no rclone: the launch
     // must still get an answer it can act on.
     let report = daemon
-        .sync_pull_before_launch("demo")
+        .sync_pull_before_launch("demo", None)
         .await
         .expect("a report");
     assert_eq!(report["ok"], false);

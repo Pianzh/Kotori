@@ -1,39 +1,22 @@
-export struct GraphicsVariableRow {
-    name: string,
-    inherited: string,
-    effective: string,
-    edit-value: string,
-    mode-label: string,
-    owner-note: string,
-    editable: bool,
-    sensitive: bool,
-}
-
-export struct GraphicsRevealedRow {
-    name: string,
-    inherited: string,
-    effective: string,
-    edit-value: string,
-}
-
 export global GraphicsBoard {
     in property <[string]> device-labels: [];
     in property <[string]> device-ids: [];
     in property <[bool]> device-writable: [];
     in property <int> gpu-index: 0;
     in property <bool> gpu-missing;
-    in property <[GraphicsVariableRow]> variables: [];
-    in property <string> managed-wine-variable;
+    in property <string> environment;
+    in property <string> effective;
+    in property <string> overrides;
+    in property <bool> loaded;
+    in property <int> save-revision;
+    in-out property <string> draft;
+    in-out property <string> baseline;
     in property <bool> available;
     in property <string> connection-message;
     in property <bool> loading;
     in property <bool> busy;
     in property <string> error;
-    in property <GraphicsRevealedRow> revealed;
-
     callback reload();
     callback save-gpu(string);
-    callback save-variable(string, string, string);
-    callback reveal(string);
-    pure callback matches-name(string, string) -> bool;
+    callback save-overrides(string, string);
 }

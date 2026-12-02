@@ -190,6 +190,8 @@ fn push_picked_path(ui: &mut Ui) {
         PathTarget::NewGameDir
         | PathTarget::NewExe
         | PathTarget::WinePrefix
+        | PathTarget::WineRuntime(_)
+        | PathTarget::CustomLauncher(_)
         | PathTarget::RcloneBinary
         | PathTarget::KopiaBinary => {}
     }

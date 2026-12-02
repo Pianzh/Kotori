@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 // 与软件版本号独立。新增 GUI 依赖的 IPC 能力时递增；更高修订应兼容旧 GUI。
-pub(crate) const PROTOCOL_REVISION: u64 = 3;
+pub(crate) const PROTOCOL_REVISION: u64 = 5;
+
+/// 包含末尾换行的请求帧上限，两端使用同一约定；读取的环境快照不受请求大小限制。
+pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024;
 
 /// 客户端这一侧的连接。
 #[cfg(unix)]
@@ -113,8 +116,12 @@ impl Connection {
             "params": params.unwrap_or_default(),
         });
 
+        let frame = req.to_string();
+        if frame.len() >= MAX_FRAME_BYTES {
+            return Err("请求超过后台服务的 64 KiB 上限，未发送".into());
+        }
         self.writer
-            .write_all(req.to_string().as_bytes())
+            .write_all(frame.as_bytes())
             .await
             .map_err(|e| e.to_string())?;
         self.writer

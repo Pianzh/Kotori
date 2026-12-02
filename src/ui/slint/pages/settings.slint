@@ -10,6 +10,7 @@ import { PathField } from "../widgets/path-field.slint";
 import { AccentButton, StdButton } from "../widgets/buttons.slint";
 import { CardRow, Group, SectionTitle } from "../widgets/card.slint";
 import { GamescopePathSettings } from "gamescope-path.slint";
+import { WineRuntimesSettings } from "wine-runtimes.slint";
 import { GraphicsSettings } from "graphics-settings.slint";
 import { SettingsLogsEntry } from "settings-logs.slint";
 
@@ -275,15 +276,18 @@ export component SettingsPage inherits ScrollView {
             bottom: 8px;
             SectionTitle { text: "游戏启动"; }
         }
+        if !root.is-windows : RevealItem {
+            revealed: root.revealed;
+            step: 5;
+            bottom: 12px;
+            WineRuntimesSettings { browse-enabled: root.browse-enabled; }
+        }
         if root.graphics-active : RevealItem {
             revealed: root.revealed;
             step: 5;
             bottom: 12px;
-            graphics := GraphicsSettings {
+            GraphicsSettings {
                 is-windows: root.is-windows;
-                editing => {
-                    root.viewport-y = Math.min(0px, root.viewport-y + root.absolute-position.y - graphics.absolute-position.y);
-                }
             }
         }
         if !root.is-windows : RevealItem {

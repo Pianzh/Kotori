@@ -186,6 +186,10 @@ fn graphics_keeps_representable_keys_with_non_utf8_inherited_values() {
     assert_eq!(present["effective_present"], true);
     assert!(present["inherited"].is_null());
     assert!(present["effective"].is_null());
+    let text = result(&fixture, "launch.graphics_text", json!({}));
+    let escaped = format!("{SECRET}=b\"ff\"");
+    assert!(has_line(&text, "environment", &escaped));
+    assert!(has_line(&text, "effective", &escaped));
     assert_eq!(row(&state, "WINEPREFIX")["owner"], "wine_prefix");
     assert_eq!(row(&state, "ENABLE_GAMESCOPE_WSI")["owner"], "gamescope");
     let wine = fixture.rpc(
@@ -194,6 +198,163 @@ fn graphics_keeps_representable_keys_with_non_utf8_inherited_values() {
     );
     assert!(wine.get("error").is_some());
     assert!(row(&graphics(&fixture, json!({})), "WINEPREFIX")["effective"].is_null());
+    fixture.shutdown();
+}
+
+fn has_line(state: &Value, field: &str, line: &str) -> bool {
+    state[field]
+        .as_str()
+        .unwrap()
+        .lines()
+        .any(|row| row == line)
+}
+
+#[test]
+fn graphics_text_shows_real_inheritance_and_round_trips_override_values() {
+    const MULTILINE: &str = r#"MULTILINE="one=two\nthree\r\n\\four""#;
+    const PATH: &str = r"FIXTURE_PATH=C:\Games\new=folder\";
+    const QUOTED: &str = r#"QUOTED="\"starts with a quote""#;
+    let mut fixture = Fixture::new("graphics-text");
+    fixture.daemon_env.extend([
+        (SECRET, INHERITED.into()),
+        (OTHER_SECRET, OTHER_INHERITED.into()),
+        ("ENABLE_GAMESCOPE_WSI", "fixture-inherited-wsi".into()),
+        ("RUST_LOG", "debug".into()),
+    ]);
+    #[cfg(unix)]
+    fixture
+        .daemon_env
+        .push(("WINEPREFIX", "/fixture/inherited".into()));
+    fixture.start();
+
+    let initial = result(&fixture, "launch.graphics_text", json!({}));
+    assert!(initial["devices"].is_array());
+    assert_eq!(initial["gpu"], "");
+    assert_eq!(initial["overrides"], "");
+    let inherited = format!("{SECRET}={INHERITED}");
+    assert!(has_line(&initial, "environment", &inherited));
+    assert!(has_line(&initial, "effective", &inherited));
+    assert!(has_line(
+        &initial,
+        "effective",
+        "ENABLE_GAMESCOPE_WSI=fixture-inherited-wsi"
+    ));
+    #[cfg(unix)]
+    {
+        assert!(has_line(
+            &initial,
+            "environment",
+            "WINEPREFIX=/fixture/inherited"
+        ));
+        assert!(
+            !initial["effective"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .any(|row| row.starts_with("WINEPREFIX="))
+        );
+    }
+
+    let draft = format!("{PATH}\n{MULTILINE}\n{QUOTED}\n{NEW_VARIABLE}=\nunset {SECRET}\n");
+    let updated = result(
+        &fixture,
+        "launch.graphics_text_set",
+        json!({ "baseline": "", "draft": draft }),
+    );
+    assert_eq!(updated["environment"], initial["environment"]);
+    assert!(!has_line(&updated, "effective", &inherited));
+    assert!(has_line(&updated, "overrides", &format!("unset {SECRET}")));
+    for line in [PATH, MULTILINE, QUOTED, &format!("{NEW_VARIABLE}=")] {
+        assert!(has_line(&updated, "effective", line));
+        assert!(has_line(&updated, "overrides", line));
+    }
+    let multiline = graphics(&fixture, json!({ "reveal": "MULTILINE" }));
+    assert_eq!(
+        row(&multiline, "MULTILINE")["effective"],
+        "one=two\nthree\r\n\\four"
+    );
+    let stored = std::fs::read_to_string(fixture.dir.join("config.toml")).unwrap();
+    assert!(!stored.contains(OTHER_SECRET));
+    assert!(!stored.contains(OTHER_INHERITED));
+
+    // GPU 和文本差异为互斥参数，自动 GPU 保存直接返回完整文本快照。
+    let malformed = fixture.rpc(
+        "launch.graphics_text_set",
+        json!({ "gpu": "", "baseline": "", "draft": draft }),
+    );
+    assert_eq!(malformed["error"]["code"], -32602);
+    let cleared = result(&fixture, "launch.graphics_text_set", json!({ "gpu": "" }));
+    assert_eq!(cleared["gpu"], "");
+    assert_eq!(cleared["overrides"], updated["overrides"]);
+    let malformed = fixture.rpc(
+        "launch.graphics_text_set",
+        json!({ "baseline": "", "draft": format!("{SECRET}=\"{OVERRIDE}\\u0000\"") }),
+    );
+    assert_eq!(malformed["error"]["code"], -32602);
+    assert!(!malformed.to_string().contains(OVERRIDE));
+
+    fixture.shutdown();
+    let log = fixture.logs();
+    assert!(log.contains("launch.graphics_text_set"));
+    for secret in [SECRET, OTHER_SECRET, INHERITED, OTHER_INHERITED, OVERRIDE] {
+        assert!(!log.contains(secret));
+    }
+    fixture.start();
+    let restored = result(&fixture, "launch.graphics_text", json!({}));
+    assert_eq!(restored["overrides"], cleared["overrides"]);
+    let inherited_again = result(
+        &fixture,
+        "launch.graphics_text_set",
+        json!({ "baseline": restored["overrides"], "draft": "" }),
+    );
+    assert_eq!(inherited_again["overrides"], "");
+    assert!(has_line(&inherited_again, "effective", &inherited));
+    fixture.shutdown();
+}
+
+#[test]
+fn graphics_text_merges_disjoint_stale_drafts_and_rejects_conflicts_atomically() {
+    let mut fixture = Fixture::new("graphics-text-merge");
+    fixture.start();
+    let old = format!("{SECRET}=first");
+    let draft = format!("{old}\n{OTHER_SECRET}=second");
+    result(
+        &fixture,
+        "launch.graphics_text_set",
+        json!({ "baseline": "", "draft": old }),
+    );
+    set(&fixture, SECRET, "set", OVERRIDE);
+
+    let merged = result(
+        &fixture,
+        "launch.graphics_text_set",
+        json!({ "baseline": old, "draft": draft }),
+    );
+    assert!(has_line(
+        &merged,
+        "overrides",
+        &format!("{SECRET}={OVERRIDE}")
+    ));
+    assert!(has_line(
+        &merged,
+        "overrides",
+        &format!("{OTHER_SECRET}=second")
+    ));
+    let conflict = fixture.rpc(
+        "launch.graphics_text_set",
+        json!({
+            "baseline": old, "draft": format!("{NEW_VARIABLE}=must-not-save\n{SECRET}=third")
+        }),
+    );
+    assert!(
+        conflict["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("其他客户端修改")
+    );
+    assert!(!conflict.to_string().contains(OVERRIDE));
+    let after = result(&fixture, "launch.graphics_text", json!({}));
+    assert_eq!(after["overrides"], merged["overrides"]);
     fixture.shutdown();
 }
 

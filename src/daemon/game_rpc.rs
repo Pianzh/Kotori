@@ -18,13 +18,7 @@ impl Daemon {
         let mut games: Vec<Value> = config
             .games
             .iter()
-            .map(|(id, game)| {
-                let mut value = game.location_view();
-                if let Value::Object(map) = &mut value {
-                    map.insert("id".to_string(), Value::String(id.clone()));
-                }
-                value
-            })
+            .map(|(id, game)| game.location_view(id))
             .collect();
         // HashMap iteration order is random; keep the library stable.
         //
@@ -51,6 +45,15 @@ impl Daemon {
         });
 
         Ok(json!({ "games": games }))
+    }
+
+    pub(super) async fn rpc_game_detail(&self, id: &str) -> Result<Value, String> {
+        let config = self.config.read().await;
+        let game = config
+            .games
+            .get(id)
+            .ok_or_else(|| format!("配置中找不到游戏: {id}"))?;
+        Ok(game.location_view(id))
     }
 
     pub(super) async fn rpc_game_remove(&self, id: &str) -> Result<Value, String> {
@@ -121,13 +124,30 @@ impl Daemon {
     }
 
     pub(super) async fn rpc_game_launch(&self, id: &str, selfcheck: bool) -> Result<Value, String> {
-        let (game, wine_prefix, prefix_source, launch) = {
+        let (game, wine_prefix, prefix_source, launch, wine) = {
             let config = self.config.read().await;
-            let Some(game) = config.games.get(id).cloned() else {
+            let Some(game) = config.games.get(id) else {
                 return Err(format!("配置中找不到游戏: {id}"));
             };
-            let (prefix, source) = crate::wine::resolve_prefix(&game, &config);
-            (game, prefix, source, config.launch.clone())
+            let (prefix, source) = crate::wine::resolve_prefix(game, &config);
+            (
+                game.clone(),
+                prefix,
+                source,
+                config.launch.clone(),
+                config.wine.clone(),
+            )
+        };
+        #[cfg(not(unix))]
+        let _ = wine;
+        let direct = game.custom_launcher_enabled || game.direct_launch;
+        #[cfg(unix)]
+        let log_mode = if game.custom_launcher_enabled {
+            "自定义启动文件"
+        } else if direct {
+            "Wine · 直接启动"
+        } else {
+            "gamescope + Wine"
         };
 
         let mounts = crate::mount::MountTable::read();
@@ -137,31 +157,48 @@ impl Daemon {
             if !game_dir.is_dir() || !exe.is_file() {
                 return Err("游戏目录或可执行文件不存在，请检查磁盘和游戏位置".into());
             }
-            let devices = if launch.gpu.is_some() {
+            let custom_launcher = game.validate_custom_launcher(&exe)?;
+            let devices = if custom_launcher.is_none() && launch.gpu.is_some() {
                 crate::graphics::discover_devices(&launch).await
             } else {
                 Vec::new()
             };
-            let environment =
-                crate::graphics::LaunchEnvironment::prepare(&launch, game.direct_launch, &devices)
-                    .map_err(|error| format!("启动设置无效：{error}"))?;
-            Ok((game_dir, exe, environment))
+            let environment = if custom_launcher.is_some() {
+                crate::graphics::LaunchEnvironment::custom_launcher(&launch)
+            } else {
+                crate::graphics::LaunchEnvironment::prepare(&launch, direct, &devices)
+            }
+            .map_err(|error| format!("启动设置无效：{error}"))?;
+            Ok((game_dir, exe, custom_launcher, environment))
         }
         .await;
-        let (game_dir, exe_path, environment) = match prepared {
+        let (game_dir, exe_path, custom_launcher, environment) = match prepared {
             Ok(paths) => paths,
             Err(error) => {
                 #[cfg(unix)]
                 if let Some(log) = crate::logs::launch::LaunchLog::begin(
                     &self.launch_log_dir().await,
                     id,
-                    game.direct_launch,
+                    log_mode,
                 ) {
                     log.note(&format!("启动失败：{error}\n"));
                 }
                 return Err(error);
             }
         };
+
+        // 同一局的第二次点击不能触发拉档或覆盖仍在使用的启动日志。
+        if custom_launcher.is_some()
+            && self.engine.list_sessions().await.iter().any(|session| {
+                session.game_id.as_deref() == Some(id)
+                    || session
+                        .exe_path
+                        .as_deref()
+                        .is_some_and(|path| crate::util::same_file(path, &exe_path))
+            })
+        {
+            return Err("目标游戏已有会话，请先结束该会话".into());
+        }
 
         // 云同步自检（用户 2026-09-22："云同步（打开游戏）前必须自检"）。整条路上
         // **只有一种情况会打断用户**：未定、指纹又认不出来 —— 那时**先不起游戏**，
@@ -223,7 +260,40 @@ impl Daemon {
         // Fetch the newest saves *before* the game can read them. Best effort on
         // a deadline: a broken backup must never keep the user out of their game
         // (see `sync_pull_before_launch`). `None` means sync had nothing to do.
-        let pulled = self.sync_pull_before_launch(id).await;
+        #[cfg(unix)]
+        let launch_log =
+            crate::logs::launch::LaunchLog::begin(&self.launch_log_dir().await, id, log_mode);
+        #[cfg(unix)]
+        let runtime = if custom_launcher.is_none() {
+            Some(
+                crate::wine::runtime::prepare(
+                    &wine,
+                    &game,
+                    &game_dir,
+                    wine_prefix.clone(),
+                    &environment,
+                )
+                .await
+                .inspect_err(|error| {
+                    if let Some(log) = &launch_log {
+                        log.note(&format!("启动失败：{error}\n"));
+                    }
+                })?,
+            )
+        } else {
+            None
+        };
+        #[cfg(unix)]
+        let save_root = crate::wine::SaveRoot::from_prefix(
+            runtime
+                .as_ref()
+                .map_or(&wine_prefix, |runtime| &runtime.prefix)
+                .clone(),
+            &prefix_source,
+        );
+        #[cfg(windows)]
+        let save_root = crate::wine::SaveRoot::for_platform(&game, &*self.config.read().await).0;
+        let pulled = self.sync_pull_before_launch(id, Some(&save_root)).await;
 
         // ⚠ 这里**没有**"仅观测的游戏不许启动"那条分支了。开着自动追踪只是说
         // "别人启动的那一局也要跟",它跟"谁把它启动起来"无关;从前那句
@@ -240,27 +310,27 @@ impl Daemon {
         );
 
         let exe = exe_path.to_string_lossy().to_string();
-        #[cfg(unix)]
-        let launch_log = crate::logs::launch::LaunchLog::begin(
-            &self.launch_log_dir().await,
-            id,
-            game.direct_launch,
-        );
         let spec = LaunchSpec {
+            custom_launcher,
+            #[cfg(unix)]
+            runtime: runtime.as_ref(),
             game_id: id,
             #[cfg(unix)]
             launch_log: launch_log.as_ref(),
             exe: &exe,
             args: &game.launch_args,
             game_dir: &game_dir,
-            wine_prefix: Some(&wine_prefix),
+            #[cfg(unix)]
+            wine_prefix: runtime.as_ref().map(|runtime| runtime.prefix.as_path()),
+            #[cfg(not(unix))]
+            wine_prefix: None,
             #[cfg(unix)]
             gamescope_path: launch.gamescope_path.as_deref(),
             environment: Some(&environment),
             profile: &game.scale_profile,
             process_name: game.process_name.as_deref(),
             watch_only: false,
-            direct_launch: game.direct_launch,
+            direct_launch: direct,
         };
 
         let session = self.engine.start_session(&spec).await.map_err(|error| {
@@ -271,6 +341,7 @@ impl Daemon {
             }
             message
         })?;
+        self.remember_launch_save_root(&session.session_id, save_root);
 
         // 档案里「游戏分辨率」空着时,让 gamescope 告诉我们游戏自己画的是多大,探到
         // 就填进档案(见 `scale_probe`)。**本次启动不生效** —— 命令行早发出去了,

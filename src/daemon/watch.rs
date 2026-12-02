@@ -198,8 +198,15 @@ impl Daemon {
         }) {
             return Ok(None);
         }
+        // 等待前台锁期间进程可能已经退出，开会话前重新确认。
+        if !crate::process::Snapshot::take().matches_exe(&game.name, &game.exe) {
+            return Ok(None);
+        }
         let exe = game.exe.to_string_lossy().to_string();
         let spec = LaunchSpec {
+            custom_launcher: None,
+            #[cfg(unix)]
+            runtime: None,
             #[cfg(unix)]
             launch_log: None,
             #[cfg(unix)]

@@ -64,6 +64,43 @@ fn old_status() -> Value {
 }
 
 #[tokio::test]
+async fn editing_overrides_does_not_send_the_daemon_environment_back() {
+    let (_dir, socket) = fixture();
+    let server = mock(&socket, |request| {
+        let saving = request["method"] == "launch.graphics_text_set";
+        let overrides = if saving {
+            assert_eq!(
+                request["params"],
+                json!({"baseline":"", "draft":"OPTION=on"})
+            );
+            "OPTION=on"
+        } else {
+            assert_eq!(request["method"], "launch.graphics_text");
+            ""
+        };
+        (
+            json!({"result": {"devices":[], "gpu":"", "environment":"SESSION=from_daemon",
+                   "effective":"SESSION=from_daemon", "overrides":overrides}}),
+            saving,
+        )
+    });
+    let (mut app, _) = App::new();
+    app.daemon_socket = socket;
+    app.daemon_startup = StartupState::Ready;
+    app.tab = Tab::Settings;
+    for message in [
+        Message::GraphicsReload,
+        Message::GraphicsOverrides(String::new(), "OPTION=on".into()),
+    ] {
+        let task = app.update(message).into_effects().pop().unwrap();
+        assert!(app.update(task.await).into_effects().is_empty());
+        assert_eq!(app.graphics.snapshot.environment, "SESSION=from_daemon");
+    }
+    assert_eq!(app.graphics.snapshot.overrides, "OPTION=on");
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn switching_tabs_reads_the_daemon_cache_without_scheduling_another_read() {
     let (dir, socket) = fixture();
     let mut methods = Vec::new();

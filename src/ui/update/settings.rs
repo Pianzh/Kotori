@@ -74,13 +74,14 @@ impl App {
                     wine,
                     environment,
                     self.update_graphics(Message::GraphicsReload),
+                    self.load_wine_runtimes(),
                 ])
             }
             Tab::Add => Task::none(),
         }
     }
 
-    fn reload_environment(&mut self) -> Task<Message> {
+    pub(super) fn reload_environment(&mut self) -> Task<Message> {
         self.environment_generation += 1;
         let generation = self.environment_generation;
         let socket = self.daemon_socket.clone();

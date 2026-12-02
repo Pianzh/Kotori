@@ -32,12 +32,11 @@ pub(in crate::ui) fn run_action(
 impl App {
     /// 那一颗「启动 / 停止」按钮被点了。
     pub(super) fn toggle_run(&mut self, game_id: String) -> Task<Message> {
-        // 启动已经在路上时按钮本来就是灰的;真到了这儿也别再发一次(那一发会开出
-        // 第二个会话)。
-        if self.launching.as_deref() == Some(game_id.as_str()) {
-            return Task::none();
-        }
         match run_action(&self.running, &game_id) {
+            // 已有会话时可以停止，即使启动请求的回包尚未收到。
+            RunAction::Launch if self.launching.as_deref() == Some(game_id.as_str()) => {
+                Task::none()
+            }
             RunAction::Launch => self.launch_game(game_id),
             RunAction::Stop => {
                 // ⚠ 「停止」会**真的把这一局结束掉**(Linux 杀进程组、Windows 杀整棵

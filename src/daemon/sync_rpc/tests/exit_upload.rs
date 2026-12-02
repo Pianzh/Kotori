@@ -227,6 +227,30 @@ async fn an_exit_without_a_reconciled_launch_is_skipped_with_its_own_reason() {
     std::fs::remove_dir_all(path.parent().unwrap()).ok();
 }
 
+#[tokio::test]
+async fn failed_launch_cleanup_waits_for_save_root_registration() {
+    let fake = FakeTool::new("exit-failed-launch-cleanup");
+    let (daemon, path) = daemon_at(fake.keyring());
+    let launch = daemon.background_sync.foreground().await;
+    let cleanup = daemon.discard_launch_save_root("failed-session");
+    tokio::pin!(cleanup);
+    tokio::select! {
+        biased;
+        _ = &mut cleanup => panic!("清理必须等启动登记完成"),
+        _ = std::future::ready(()) => {}
+    }
+
+    let config = daemon.config.read().await;
+    let (root, _) = crate::wine::SaveRoot::for_platform(&config.games["demo"], &config);
+    drop(config);
+    daemon.remember_launch_save_root("failed-session", root);
+    drop(launch);
+
+    cleanup.await;
+    assert!(daemon.sync.launch_save_roots.lock().unwrap().is_empty());
+    std::fs::remove_dir_all(path.parent().unwrap()).ok();
+}
+
 /// 对上了账 ⇒ 退出上传**过得了这一道**（走到引擎那一步才可能失败）。
 ///
 /// ⚠ 断言的是"不是 `Skipped`"：单测夹具里没有引擎/凭据，所以它必然在下一段掉头 ——

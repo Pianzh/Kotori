@@ -177,20 +177,23 @@ pub(super) async fn prefix_is_unshared(
 /// 被单测直接验（下面 `a_prefix_another_session_still_uses_is_left_alone`）。
 pub(super) async fn close_wine_unshared(
     sessions: &Arc<RwLock<HashMap<String, ScaleSession>>>,
-    prefix: Option<&Path>,
-    except: Option<&str>,
+    session: &ScaleSession,
 ) {
-    let Some(prefix) = prefix else {
+    let Some(prefix) = session.wine_prefix.as_deref() else {
         return;
     };
-    if !prefix_is_unshared(sessions, prefix, except).await {
+    if !prefix_is_unshared(sessions, prefix, Some(session.session_id.as_str())).await {
         tracing::info!(
             "prefix {} 还有别的会话在用，不关它的 wine server",
             prefix.display()
         );
         return;
     }
-    crate::wine::close_prefix(prefix).await;
+    if let Some(wineserver) = &session.wineserver {
+        crate::wine::close_prefix_with(wineserver, prefix).await;
+    } else {
+        crate::wine::close_prefix(prefix).await;
+    }
 }
 
 #[cfg(test)]
@@ -257,26 +260,35 @@ mod tests {
             process_name: None,
             exe_path: None,
             wine_prefix: prefix.map(Path::to_path_buf),
+            wineserver: None,
             watch_only: false,
             direct: false,
+            custom: None,
         }
     }
 
-    /// BUG-22 的回归：**共用一个 prefix 的两个会话**里，一个收尾不该把另一个的
-    /// wine server 一起关掉（`wineserver -k` 会把那个 prefix 上的一切带走）。
+    /// 同一 prefix 的会话即便选了不同运行时，也要等最后一局退出才能关 server。
     #[tokio::test]
     async fn a_prefix_another_session_still_uses_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("kotori-teardown-{}", uuid::Uuid::new_v4()));
+        let server = dir.join("wineserver");
+        let calls = dir.join("calls");
+        crate::secrets::testing::write_executable(
+            &server,
+            &format!(
+                "#!/bin/sh\n[ \"$1\" != --kotori-warmup ] || exit 0\nprintf '%s\\n' \"$1\" \"$WINEPREFIX\" >> '{}'\n",
+                calls.display()
+            ),
+        );
         let sessions: Arc<RwLock<HashMap<String, ScaleSession>>> =
             Arc::new(RwLock::new(HashMap::new()));
-        let shared = Path::new("/home/me/.wine");
-        sessions
-            .write()
-            .await
-            .insert("a".into(), session("a", Some(shared)));
-        sessions
-            .write()
-            .await
-            .insert("b".into(), session("b", Some(shared)));
+        let shared = &dir.join("prefix");
+        let mut a = session("a", Some(shared));
+        a.wineserver = Some(server);
+        let mut b = session("b", Some(shared));
+        b.wineserver = Some(dir.join("new-default/wineserver"));
+        sessions.write().await.insert("a".into(), a.clone());
+        sessions.write().await.insert("b".into(), b);
 
         assert!(
             !prefix_is_unshared(&sessions, shared, Some("a")).await,
@@ -284,10 +296,18 @@ mod tests {
         );
         // 自己不算"别人"：表里只剩自己时，那就是该关的时候。
         assert!(!prefix_is_unshared(&sessions, shared, None).await);
+        close_wine_unshared(&sessions, &a).await;
+        assert!(!calls.exists(), "共用 prefix 时不能调用旧版 wineserver");
 
         // b 走了 ⇒ 才轮到关。
         sessions.write().await.remove("b");
         assert!(prefix_is_unshared(&sessions, shared, Some("a")).await);
+        close_wine_unshared(&sessions, &a).await;
+        assert_eq!(
+            std::fs::read_to_string(calls).unwrap(),
+            format!("-k\n{}\n", shared.display())
+        );
+        std::fs::remove_dir_all(&dir).ok();
 
         // 用**别的** prefix 的会话不影响判断。
         sessions.write().await.insert(

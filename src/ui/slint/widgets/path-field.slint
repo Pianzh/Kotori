@@ -14,6 +14,7 @@ export component PathField inherits HorizontalLayout {
     in-out property <string> text;
     in property <string> placeholder;
     in property <length> field-width: 300px;
+    in property <bool> field-enabled: true;
     in property <bool> browse-enabled: true;
     callback edited(string);
     callback browse-clicked();
@@ -23,6 +24,7 @@ export component PathField inherits HorizontalLayout {
 
     TextField {
         field-width: root.field-width;
+        field-enabled: root.field-enabled;
         text <=> root.text;
         placeholder: root.placeholder;
         edited(value) => { root.edited(value); }

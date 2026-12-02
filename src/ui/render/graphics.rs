@@ -32,6 +32,7 @@ pub(super) fn push(ui: &Ui) {
         |v| board.set_error(v),
     );
 
+    push_environment(ui, &board, available);
     let snapshot = &graphics.snapshot;
     let mut ids = vec![SharedString::default()];
     let mut labels = vec![SharedString::from("跟随系统")];
@@ -71,109 +72,44 @@ pub(super) fn push(ui: &Ui) {
     push_int(board.get_gpu_index(), gpu_index as i32, |v| {
         board.set_gpu_index(v)
     });
+}
 
-    let wine_variable = snapshot
-        .variables
-        .iter()
-        .find(|row| row.owner.as_deref() == Some("wine_prefix"));
-    push_str(
-        board.get_managed_wine_variable(),
-        wine_variable.map_or("", |row| row.name.as_str()),
-        |v| board.set_managed_wine_variable(v),
-    );
-    let rows = snapshot.variables.iter().map(|row| GraphicsVariableRow {
-        name: row.name.as_str().into(),
-        inherited: environment_value(
-            row.inherited.as_deref(),
-            row.inherited_present,
-            row.sensitive,
-        ),
-        effective: effective_value(
-            row.effective.as_deref(),
-            row.effective_present,
-            row.sensitive,
-            row.owner.as_deref(),
-        ),
-        edit_value: if row.sensitive {
-            SharedString::default()
-        } else {
-            edit_value(row.effective.as_deref())
-        },
-        mode_label: match (row.owner.as_deref(), row.mode.as_str()) {
-            (Some("wine_prefix"), _) => "按游戏解析",
-            (Some("gpu"), _) => "显卡选择生效",
-            (Some("gamescope"), "inherit") if !row.inherited_present => "gamescope 默认",
-            (_, "set") => "已设置",
-            (_, "unset") => "已取消设置",
-            _ => "继承",
-        }
-        .into(),
-        owner_note: match row.owner.as_deref() {
-            Some("gpu") => "此行随显卡选择调整，手动保存的环境变量覆盖优先。",
-            Some("gamescope") => "此变量的默认值 0 仅用于 gamescope 启动。",
-            _ => "",
-        }
-        .into(),
-        editable: row.owner.as_deref() != Some("wine_prefix"),
-        sensitive: row.sensitive,
-    });
-    push_rows(board.get_variables(), rows.collect(), |v| {
-        board.set_variables(v)
-    });
-
-    let revealed = if app.tab == Tab::Settings && available {
-        graphics.revealed.as_ref().and_then(|name| {
-            snapshot
-                .variables
-                .iter()
-                .find(|row| row.sensitive && row.name == *name)
-        })
+fn push_environment(ui: &Ui, board: &GraphicsBoard<'_>, available: bool) {
+    let app = &ui.app;
+    let graphics = &app.graphics;
+    let loaded = app.tab == Tab::Settings && available && graphics.loaded;
+    let snapshot = &graphics.snapshot;
+    let (environment, effective, overrides) = if loaded {
+        (
+            snapshot.environment.as_str(),
+            snapshot.effective.as_str(),
+            snapshot.overrides.as_str(),
+        )
     } else {
-        None
+        ("", "", "")
     };
-    let revealed = revealed.map_or_else(GraphicsRevealedRow::default, |row| GraphicsRevealedRow {
-        name: row.name.as_str().into(),
-        inherited: environment_value(row.inherited.as_deref(), row.inherited_present, false),
-        effective: effective_value(
-            row.effective.as_deref(),
-            row.effective_present,
-            false,
-            row.owner.as_deref(),
-        ),
-        edit_value: edit_value(row.effective.as_deref()),
+    push_str(board.get_environment(), environment, |v| {
+        board.set_environment(v)
     });
-    push_eq(board.get_revealed(), revealed, |v| board.set_revealed(v));
-}
+    push_str(board.get_effective(), effective, |v| board.set_effective(v));
+    push_str(board.get_overrides(), overrides, |v| board.set_overrides(v));
+    push_bool(board.get_loaded(), loaded, |v| board.set_loaded(v));
 
-fn environment_value(value: Option<&str>, present: bool, masked: bool) -> SharedString {
-    match value {
-        _ if masked && (present || value.is_some()) => "••••（已隐藏）",
-        None if present => "非 UTF-8，无法显示",
-        None => "未设置",
-        Some("") => "（空值）",
-        Some(value) => value,
+    let dirty = board.get_draft() != board.get_baseline();
+    if loaded {
+        // 刷新和显卡回复只更新已保存文本，只有覆盖保存成功才会确认草稿。
+        let save_revision = graphics.overrides_saved as i32;
+        if !dirty || board.get_save_revision() != save_revision {
+            push_str(board.get_baseline(), overrides, |v| board.set_baseline(v));
+            push_str(board.get_draft(), overrides, |v| board.set_draft(v));
+        }
+        push_int(board.get_save_revision(), save_revision, |v| {
+            board.set_save_revision(v)
+        });
+    } else if !dirty {
+        push_str(board.get_baseline(), "", |v| board.set_baseline(v));
+        push_str(board.get_draft(), "", |v| board.set_draft(v));
     }
-    .into()
-}
-
-fn effective_value(
-    value: Option<&str>,
-    present: bool,
-    masked: bool,
-    owner: Option<&str>,
-) -> SharedString {
-    if owner == Some("wine_prefix") {
-        "由「Wine 目录（prefix）」设置确定".into()
-    } else {
-        environment_value(value, present, masked)
-    }
-}
-
-fn edit_value(value: Option<&str>) -> SharedString {
-    value
-        .filter(|value| *value != "••••")
-        .unwrap_or_default()
-        .into()
 }
 
 fn push_rows<T: Clone + PartialEq + 'static>(

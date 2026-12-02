@@ -65,9 +65,10 @@ component GameRow inherits Rectangle {
         VerticalLayout {
             alignment: center;
             Text {
-                text: root.game.state == 1 ? "● 运行中" : (root.game.state == 2 ? "● 仅监视" : "");
+                text: root.game.state == 3 ? "● 启动器已执行，等待游戏 exe"
+                    : root.game.state == 1 ? "● 运行中" : (root.game.state == 2 ? "● 仅监视" : "");
                 font-size: 11px;
-                color: root.game.state == 2 ? Tokens.warn : Tokens.ok;
+                color: root.game.state >= 2 ? Tokens.warn : Tokens.ok;
             }
         }
 

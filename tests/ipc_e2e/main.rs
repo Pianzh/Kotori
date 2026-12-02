@@ -22,6 +22,7 @@ mod helpers;
 mod native;
 
 mod cloud_delete;
+mod custom_launcher;
 mod daemon;
 #[cfg(target_os = "linux")]
 mod gui_daemon_upgrade;
@@ -29,6 +30,7 @@ mod launch_logs;
 mod library;
 mod multi_client;
 mod pairing;
+mod runtime_launch;
 mod session;
 mod sync;
 mod sync_background;

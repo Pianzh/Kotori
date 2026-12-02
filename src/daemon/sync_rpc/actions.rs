@@ -14,8 +14,7 @@ use crate::sync::{baseline, decision, root_scope::RootScope};
 
 use super::scope::ScopedVersion;
 use super::{
-    CHECK_TIMEOUT, Daemon, ExitUpload, GameOutcome, Refusal, SETTLE_DELAY, SkipReason,
-    exit_upload_gate, sync,
+    CHECK_TIMEOUT, Daemon, ExitUpload, GameOutcome, Refusal, SETTLE_DELAY, SkipReason, sync,
 };
 
 mod upload;
@@ -300,6 +299,11 @@ impl Daemon {
     // 从本文件搬去了 `sync_rpc/launch_sync.rs`：它自己就有一张判定表要逐格对齐
     // （PLATFORMS.md §6.3），与"真的搬存档"的几个 RPC 放一起会长到读不动。
 
+    #[cfg(test)]
+    pub(in crate::daemon) async fn sync_after_game_exit(&self, game_id: &str) -> ExitUpload {
+        self.sync_after_session_exit(game_id, None).await
+    }
+
     /// Upload after a game exits.
     ///
     /// Runs detached from the session watcher: an upload must never hold up the
@@ -310,39 +314,20 @@ impl Daemon {
     /// 于是"开关关着"与"引擎没装"在调用方眼里一模一样 —— 手动「立即同步」走的是另一个
     /// 函数、不受单款开关限制，用户看到的现象正是"手动能传、自动不传"，而没有任何一处
     /// 说得清原因。判据与文案只有一份：`exit_upload::exit_upload_gate`。
-    ///
-    pub(in crate::daemon) async fn sync_after_game_exit(&self, game_id: &str) -> ExitUpload {
+    pub(in crate::daemon) async fn sync_after_session_exit(
+        &self,
+        game_id: &str,
+        session_id: Option<&str>,
+    ) -> ExitUpload {
         // 先预留前台；后台也要避开游戏退出到运行环境刷完盘之间的窗口。
         let _foreground = self.background_sync.foreground().await;
         let _target = self.background_sync.target.read().await;
         let started = std::time::Instant::now();
-        // 闸门第三问是"本次启动前跟云端对上过账了吗"（§6.6 闸门 b）。**在这里读、
-        // 不在这里撤**：那块牌子的意思是"这一局已经对上过账"，一局玩完传上去了这句话
-        // 仍然成立（生命周期写在 `LaunchSync` 头上）。
-        let launch_sync = self.sync.launch_sync.is_settled(game_id);
-        let settings = {
-            // ⚠ 读锁只在这几行里，`exit_upload_gate` 是纯函数、没有 `await`（PLATFORMS.md
-            //   §0.1 第 12 条：配置读锁绝不许跨 `await` 持有）。
-            let config = self.config.read().await;
-            match exit_upload_gate(game_id, &config, launch_sync) {
-                Ok(settings) => settings,
-                Err(refusal) => {
-                    self.sync
-                        .remember_note(game_id, "上传", true, refusal.detail.clone());
-                    return ExitUpload::Skipped(refusal);
-                }
-            }
-        };
-
-        let (name, targets) = match self.sync_targets(game_id).await {
-            Ok(pair) => pair,
-            Err(error) => {
-                // 过了闸门还走到这里 = 位置配了但这一刻解析不出来（盘没插之类）。
-                let refusal = Refusal {
-                    reason: SkipReason::LocationsUnresolved,
-                    detail: error.clone(),
-                };
-                self.sync.remember_note(game_id, "上传", true, error);
+        let (settings, name, targets) = match self.exit_upload_inputs(game_id, session_id).await {
+            Ok(inputs) => inputs,
+            Err(refusal) => {
+                self.sync
+                    .remember_note(game_id, "上传", true, &refusal.detail);
                 return ExitUpload::Skipped(refusal);
             }
         };

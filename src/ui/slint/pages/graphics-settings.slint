@@ -1,15 +1,15 @@
-import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { ComboBox } from "std-widgets.slint";
 import { Tokens } from "../theme.slint";
 import { Divider } from "../widgets/base.slint";
 import { AccentButton, StdButton } from "../widgets/buttons.slint";
 import { Group } from "../widgets/card.slint";
-import { GraphicsBoard, GraphicsVariableRow } from "../state/graphics-board.slint";
-import { GraphicsEditor } from "graphics-editor.slint";
+import { GraphicsBoard } from "../state/graphics-board.slint";
+import { GraphicsEditor, GraphicsTextPreview } from "graphics-editor.slint";
 
 component GraphicsValueLine inherits Text {
     font-size: 12px;
     color: Tokens.text-2;
-    wrap: char-wrap;
+    wrap: word-wrap;
 }
 
 component GraphicsGpuSettings inherits VerticalLayout {
@@ -51,114 +51,42 @@ component GraphicsGpuSettings inherits VerticalLayout {
     }
 }
 
-component GraphicsEnvironmentRow inherits VerticalLayout {
-    in property <GraphicsVariableRow> entry;
-    in property <bool> can-write;
-    private property <bool> revealed: root.entry.name == GraphicsBoard.revealed.name;
-    callback edit(string, string, bool, bool);
-    callback hide();
-
-    Divider { }
-    HorizontalLayout {
-        padding: 10px;
-        spacing: 8px;
-        VerticalLayout {
-            spacing: 3px;
-            horizontal-stretch: 1;
-            Text {
-                text: root.entry.name;
-                font-size: 13px;
-                font-weight: 600;
-                color: Tokens.text;
-                wrap: char-wrap;
-            }
-            GraphicsValueLine {
-                text: "守护进程：" + (root.revealed ? GraphicsBoard.revealed.inherited : root.entry.inherited);
-            }
-            GraphicsValueLine {
-                text: "游戏启动（" + root.entry.mode-label + "）：" + (root.revealed ? GraphicsBoard.revealed.effective : root.entry.effective);
-            }
-            if root.entry.owner-note != "" : GraphicsValueLine { text: root.entry.owner-note; }
-        }
-        if root.entry.sensitive : StdButton {
-            label: root.revealed ? "隐藏" : "查看值";
-            button-width: 76px;
-            button-enabled: root.revealed || root.can-write;
-            clicked => {
-                if root.revealed { root.hide(); }
-                else { GraphicsBoard.reveal(root.entry.name); }
-            }
-        }
-        if root.entry.editable : edit-variable := StdButton {
-            label: "编辑";
-            button-width: 68px;
-            button-enabled: root.can-write;
-            clicked => {
-                root.edit(root.entry.name, root.revealed ? GraphicsBoard.revealed.edit-value : root.entry.edit-value,
-                    root.entry.sensitive, root.entry.sensitive && !root.revealed);
-            }
-        }
-    }
-}
-
 component GraphicsEnvironmentPanel inherits VerticalLayout {
     in property <bool> can-write;
     in property <bool> is-windows;
-    callback editing();
-    private property <length> list-offset;
 
     padding: 16px;
-    spacing: 8px;
-    Text {
-        text: "每次只保存当前变量，改动从下次启动游戏生效。覆盖值会写入 config.toml，请勿填入需要加密保管的凭据。";
-        font-size: 12px;
-        color: Tokens.text-3;
-        wrap: word-wrap;
+    spacing: 12px;
+    if GraphicsBoard.loaded || GraphicsBoard.draft != GraphicsBoard.baseline : GraphicsEditor {
+        can-save: root.can-write && GraphicsBoard.loaded;
     }
-    if !root.is-windows : GraphicsValueLine {
-        text: "下方预览以 gamescope 启动为准。";
-    }
-    editor := GraphicsEditor { can-save: root.can-write; }
-    variable-search := LineEdit {
-        accessible-label: "按变量名筛选";
-        placeholder-text: "按变量名筛选";
-        edited => { root.list-offset = 0px; }
-    }
-    if GraphicsBoard.variables.length == 0 : GraphicsValueLine {
-        text: "暂无环境变量。";
-    }
-    if GraphicsBoard.variables.length > 0 : environment-list := ScrollView {
-        height: 288px;
-        horizontal-stretch: 1;
-        viewport-width: self.visible-width;
-        viewport-y <=> root.list-offset;
-        VerticalLayout {
-            for row in GraphicsBoard.variables : VerticalLayout {
-                if variable-search.text == "" || GraphicsBoard.matches-name(row.name, variable-search.text) : GraphicsEnvironmentRow {
-                    entry: row;
-                    can-write: root.can-write;
-                    edit(name, value, sensitive, hidden) => {
-                        editor.edit(name, value, sensitive, hidden);
-                        root.editing();
-                    }
-                    hide => {
-                        editor.clear-value();
-                        GraphicsBoard.reveal("");
-                    }
-                }
-            }
+    if GraphicsBoard.loaded : VerticalLayout {
+        spacing: 12px;
+        Divider { }
+        environment := GraphicsTextPreview {
+            title: "守护进程继承的环境";
+            text: GraphicsBoard.environment;
         }
+        effective := GraphicsTextPreview {
+            title: "游戏启动环境预览";
+            text: GraphicsBoard.effective;
+        }
+        if !root.is-windows : GraphicsValueLine {
+            text: "预览以 gamescope 启动为准。WINEPREFIX 随游戏解析，可在「Wine 目录（prefix）」中配置默认值。";
+        }
+    }
+    if !GraphicsBoard.loaded && !GraphicsBoard.loading && GraphicsBoard.connection-message == "" : GraphicsValueLine {
+        text: "尚未读到启动环境。";
     }
 }
 
 export component GraphicsSettings inherits Group {
     in property <bool> is-windows;
-    callback editing();
 
-    private property <bool> can-write: GraphicsBoard.available && !GraphicsBoard.loading && !GraphicsBoard.busy;
+    private property <bool> idle: GraphicsBoard.available && !GraphicsBoard.loading && !GraphicsBoard.busy;
     private property <bool> environment-open: false;
 
-    if !root.is-windows : GraphicsGpuSettings { can-write: root.can-write; }
+    if !root.is-windows : GraphicsGpuSettings { can-write: root.idle && GraphicsBoard.loaded; }
     if !root.is-windows : Divider { }
     VerticalLayout {
         padding: 16px;
@@ -166,7 +94,7 @@ export component GraphicsSettings inherits Group {
         HorizontalLayout {
             spacing: 8px;
             Text {
-                text: "守护进程环境变量（\{GraphicsBoard.variables.length} 项）";
+                text: "守护进程环境变量";
                 font-size: 14px;
                 font-weight: 600;
                 color: Tokens.text;
@@ -179,15 +107,18 @@ export component GraphicsSettings inherits Group {
                 button-width: 116px;
                 clicked => {
                     root.environment-open = !root.environment-open;
-                    if !root.environment-open { GraphicsBoard.reveal(""); }
+                    if root.environment-open && root.idle && !GraphicsBoard.loaded { GraphicsBoard.reload(); }
                 }
             }
-            environment-reload := StdButton {
+            if root.environment-open : environment-reload := StdButton {
                 label: "重新读取";
                 button-width: 96px;
-                button-enabled: root.can-write;
+                button-enabled: root.idle;
                 clicked => { GraphicsBoard.reload(); }
             }
+        }
+        if !root.environment-open && GraphicsBoard.draft != GraphicsBoard.baseline : GraphicsValueLine {
+            text: "有未保存的环境覆盖草稿。";
         }
         if GraphicsBoard.loading || GraphicsBoard.busy || GraphicsBoard.connection-message != "" : GraphicsValueLine {
             text: GraphicsBoard.connection-message != "" ? GraphicsBoard.connection-message
@@ -201,8 +132,7 @@ export component GraphicsSettings inherits Group {
         }
     }
     if root.environment-open : GraphicsEnvironmentPanel {
-        can-write: root.can-write;
+        can-write: root.idle;
         is-windows: root.is-windows;
-        editing => { root.editing(); }
     }
 }

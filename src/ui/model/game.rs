@@ -72,6 +72,7 @@ pub struct UiGame {
     pub exe_mount: MountRef,
     /// 传给这个 exe 的额外参数(存的是原始 argv,页面里拼成一行显示)。
     pub launch_args: Vec<String>,
+    pub launch_setup: GameLaunchSetup,
     pub save_paths: Vec<SavePathDraft>,
     /// 自动追踪:游戏不必由 kotori 启动,进程一出现就跟着记一局(见
     /// `GameConfig::auto_watch`)。它与"能不能启动"无关。
@@ -128,6 +129,8 @@ pub(in crate::ui) struct Draft {
     /// 正在跑的游戏(daemon 那边是按字段 patch 的)。
     pub(in crate::ui) launch_args: String,
     pub(in crate::ui) launch_args_original: String,
+    pub(in crate::ui) launch_setup: GameLaunchSetup,
+    pub(in crate::ui) launch_setup_original: GameLaunchSetup,
     pub(in crate::ui) save_paths: Vec<SavePathDraft>,
     pub(in crate::ui) save_paths_original: Vec<SavePathDraft>,
     pub(in crate::ui) root_save_editor: crate::ui::root_saves::RootSaveEditor,
@@ -174,6 +177,8 @@ impl Draft {
             exe_mount_original: game.exe_mount.clone(),
             launch_args: game.launch_args.join(" "),
             launch_args_original: game.launch_args.join(" "),
+            launch_setup: game.launch_setup.clone(),
+            launch_setup_original: game.launch_setup.clone(),
             save_paths: game.save_paths.clone(),
             save_paths_original: game.save_paths.clone(),
             root_save_editor: Default::default(),
@@ -251,6 +256,7 @@ impl Draft {
             && self.game_dir_mount == stored.game_dir_mount
             && self.exe_mount == stored.exe_mount
             && self.launch_args.trim() == stored.launch_args.trim()
+            && self.launch_setup == stored.launch_setup
             && self.save_paths == stored.save_paths
             && profile_from_draft(self).ok() == profile_from_draft(&stored).ok()
     }
@@ -275,11 +281,12 @@ impl Draft {
     }
 }
 
-/// 一笔保存**写的是哪一组**。三组各自独立：
+/// 一笔保存**写的是哪一组**。各组独立：
 ///
 /// - `Auto`：缩放、启动方式、自动追踪、额外参数……改一下就防抖写回；
 /// - `Paths`：「路径」组（根目录 / exe / 两个挂载引用），**只有按保存按钮才写**；
 /// - `Saves`：「存档位置」组，同样按按钮才写。
+/// - `Launch`：Wine 运行时与自定义启动文件，按按钮才写。
 ///
 /// 用户 2026-09-25 改的主意：路径与存档位置打到一半就被自动保存写下去会误伤
 /// （daemon 会拒、界面弹错，真写错一次就把这一款指到别处了）。
@@ -288,6 +295,7 @@ pub(crate) enum SaveScope {
     Auto,
     Paths,
     Saves,
+    Launch,
 }
 
 /// 一笔在路上的保存:带走了哪份草稿(以及它属于哪个游戏)、写的是哪一组。

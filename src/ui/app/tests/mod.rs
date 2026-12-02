@@ -247,6 +247,7 @@ fn the_run_button_stops_a_running_game_instead_of_launching_it_again() {
         SessionInfo {
             session_id: "s1".into(),
             watch_only: false,
+            waiting_for_game: false,
         },
     );
     let _ = app.update(Message::ToggleRun("demo".into()));

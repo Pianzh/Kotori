@@ -1,6 +1,5 @@
 import { CardRow, Group, SectionTitle } from "../widgets/card.slint";
 import { StdButton } from "../widgets/buttons.slint";
-import { GraphicsBoard } from "../state/graphics-board.slint";
 import { LogBoard, LogViewer } from "log-viewer.slint";
 
 export component SettingsLogsEntry inherits VerticalLayout {
@@ -14,10 +13,7 @@ export component SettingsLogsEntry inherits VerticalLayout {
             StdButton {
                 label: "查看日志";
                 button-width: 92px;
-                clicked => {
-                    GraphicsBoard.reveal("");
-                    LogBoard.open-kotori();
-                }
+                clicked => { LogBoard.open-kotori(); }
             }
         }
     }

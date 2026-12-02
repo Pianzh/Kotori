@@ -136,6 +136,11 @@ impl App {
                             SaveScope::Saves => {
                                 draft.save_paths_original = attempt.draft.save_paths.clone();
                             }
+                            SaveScope::Launch => {
+                                draft.launch_setup_original = attempt.draft.launch_setup.clone();
+                                self.launch_save_message =
+                                    Some(FormMsg::ok("已保存，下次启动时生效。"));
+                            }
                         }
                     }
                     self.report_saved(
@@ -158,6 +163,9 @@ impl App {
                 error_task = self.set_error(format!("保存失败: {e}"));
                 if same_game {
                     self.report_saved(format!("保存失败: {e}"), false);
+                    if scope == SaveScope::Launch {
+                        self.launch_save_message = Some(FormMsg::error(format!("保存失败：{e}")));
+                    }
                 }
             }
         }
@@ -192,6 +200,7 @@ impl App {
         self.cancel_auto_save();
         // 排队中的那笔也作废：用户刚说了"还原成已保存的设置"，没有人还想要它。
         self.pending_save = None;
+        self.launch_save_message = None;
         let Some(game) = self.selected_game().cloned() else {
             return Task::none();
         };

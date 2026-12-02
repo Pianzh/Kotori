@@ -12,6 +12,7 @@ mod background_sync;
 mod banner;
 mod cloud;
 mod graphics;
+mod launch;
 mod picker;
 mod profile;
 pub(super) mod refresh;
@@ -76,9 +77,10 @@ impl App {
             Message::LibraryRead(generation, result) => self.library_read(generation, result),
             m @ (Message::GraphicsReload
             | Message::GraphicsGpu(_)
-            | Message::GraphicsVariable(..)
-            | Message::GraphicsReveal(_)
+            | Message::GraphicsOverrides(..)
             | Message::GraphicsLoaded(..)) => self.update_graphics(m),
+            Message::WineRuntimeEdit(edit) => self.update_wine_runtime(edit),
+            Message::GameLaunchEdit(edit) => self.update_game_launch(edit),
             Message::DaemonStartupFinished(result) => self.daemon_startup_finished(result),
             Message::GamesLoaded(Ok(games)) => {
                 let first_connection = self.daemon_startup == daemon_startup::StartupState::Ready
@@ -190,6 +192,7 @@ impl App {
                     self.refresh.leave_detail();
                     self.selected = Some(g.id.clone());
                     self.saved_msg = None;
+                    self.launch_save_message = None;
                     self.confirm_delete = false;
                     // 二次确认属于上一款,别带过来。
                     self.confirm_stop = false;
@@ -444,6 +447,7 @@ impl App {
                 self.saving = false;
                 self.service_busy = false;
                 self.gamescope.busy = false;
+                self.wine_runtime_form.busy = false;
                 self.graphics.clear();
                 self.sync_form.busy = false;
                 self.sync_form.finish_settings_save(false);

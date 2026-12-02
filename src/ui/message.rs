@@ -62,6 +62,8 @@ pub enum PathTarget {
     SavePath(usize),
     /// 设置页:wine prefix。
     WinePrefix,
+    WineRuntime(u64),
+    CustomLauncher(u64),
     /// 云同步页:两个引擎的可执行文件位置(「程序位置」那一组)。
     RcloneBinary,
     KopiaBinary,
@@ -218,6 +220,8 @@ pub enum Message {
     SaveWinePrefix,
     ClearWinePrefix,
     WinePrefixSaved(Result<(), String>),
+    WineRuntimeEdit(WineRuntimeEdit),
+    GameLaunchEdit(GameLaunchEdit),
     GamescopePathChanged(String),
     SetGamescopePath(bool),
     GamescopePathLoaded(Result<Option<String>, String>),
@@ -244,9 +248,8 @@ pub enum Message {
     EnvironmentReload,
     GraphicsReload,
     GraphicsGpu(String),
-    GraphicsVariable(String, String, String),
-    GraphicsReveal(String),
-    GraphicsLoaded(u64, Option<String>, Result<Box<GraphicsSnapshot>, String>),
+    GraphicsOverrides(String, String),
+    GraphicsLoaded(u64, Result<Box<GraphicsSnapshot>, String>),
     StopDone(Result<(), String>),
 
     // --- cloud sync (settings tab) ---

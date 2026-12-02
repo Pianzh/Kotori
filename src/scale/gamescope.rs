@@ -9,7 +9,6 @@ use tokio::sync::broadcast;
 
 use crate::config::{FALLBACK_OUTPUT_HEIGHT, FALLBACK_OUTPUT_WIDTH};
 use crate::process;
-use crate::util::executor::find_binary;
 
 use super::teardown::{
     GAME_GONE_GRACE, GAME_POLL, TEARDOWN_GRACE, TEARDOWN_POLL, close_wine_unshared,
@@ -142,6 +141,9 @@ impl ScaleEngine for GamescopeScaleEngine {
         if spec.watch_only {
             return super::direct::start_watch_session(&self.sessions, &self.events, spec).await;
         }
+        if let Some(launcher) = spec.custom_launcher {
+            return super::custom::start(&self.sessions, &self.events, spec, launcher).await;
+        }
         // 用户选了"不走缩放直接启动":不套 gamescope,但会话登记与退出后的
         // 自动上传照旧(见 `direct`)。
         if spec.direct_launch {
@@ -156,10 +158,6 @@ impl ScaleEngine for GamescopeScaleEngine {
                     .unwrap_or_else(|| "请安装 gamescope，或在「设置」中指定它的位置".to_string()),
             ));
         };
-        if find_binary("wine").is_none() {
-            return Err(ScaleError::WineNotFound);
-        }
-
         let screen = screen_size();
         let cmd = self.compose_command(spec, screen);
         tracing::debug!("gamescope executable: {}", gamescope_path.display());
@@ -186,6 +184,9 @@ impl ScaleEngine for GamescopeScaleEngine {
 
         if let Some(environment) = spec.environment {
             environment.apply(&mut command);
+        }
+        if let Some(runtime) = spec.runtime {
+            command.envs(&runtime.environment);
         }
         if let Some(log) = spec.launch_log {
             log.attach(&mut command);
@@ -229,8 +230,9 @@ impl ScaleEngine for GamescopeScaleEngine {
 
         // 把这个 prefix 记进数据目录:万一这一局之后我们没机会收尾(daemon 被 SIGKILL、
         // 被另一个实例顶掉),下一个 daemon 至少能在关机时把它关干净(见 `wine_prefixes`)。
+        let wineserver = spec.runtime.map(|runtime| runtime.wineserver.clone());
         if let Some(prefix) = spec.wine_prefix {
-            crate::wine_prefixes::record(prefix);
+            crate::wine_prefixes::record(prefix, wineserver.as_deref());
         }
 
         let session = ScaleSession {
@@ -245,8 +247,10 @@ impl ScaleEngine for GamescopeScaleEngine {
             exe_path: Some(PathBuf::from(spec.exe)),
             output_size: spec.profile.output_size_for(screen),
             wine_prefix: spec.wine_prefix.map(Path::to_path_buf),
+            wineserver,
             watch_only: false,
             direct: false,
+            custom: None,
         };
 
         self.sessions
@@ -262,7 +266,7 @@ impl ScaleEngine for GamescopeScaleEngine {
         let sid = session.session_id.clone();
         let game_id = session.game_id.clone();
         let watched = session.process_name.clone();
-        let wine_prefix = session.wine_prefix.clone();
+        let watched_session = session.clone();
         tokio::spawn(async move {
             let status = child.wait().await;
             // `code()` is `None` when a signal killed the process, which is exactly
@@ -286,7 +290,7 @@ impl ScaleEngine for GamescopeScaleEngine {
 
             // Everything of the game's is gone by now; wine's server is the last
             // thing to close, or it leaves a `winedevice.exe` behind.
-            close_wine_unshared(&sessions, wine_prefix.as_deref(), Some(sid.as_str())).await;
+            close_wine_unshared(&sessions, &watched_session).await;
 
             sessions.write().await.remove(&sid);
             let _ = events.send(SessionEvent {
@@ -303,7 +307,7 @@ impl ScaleEngine for GamescopeScaleEngine {
         let watchdog = pgid as i32;
         let watchdog_sid = session.session_id.clone();
         let watchdog_sessions = self.sessions.clone();
-        let watchdog_prefix = session.wine_prefix.clone();
+        let watchdog_session = session.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(TEARDOWN_POLL).await;
@@ -335,12 +339,7 @@ impl ScaleEngine for GamescopeScaleEngine {
                 kill_session_now(watchdog);
                 // 还留着的那一份就用 wine 自己的服务器收:`wineserver -k` 之后
                 // `winedevice.exe` 才会真的消失(实测)。
-                close_wine_unshared(
-                    &watchdog_sessions,
-                    watchdog_prefix.as_deref(),
-                    Some(watchdog_sid.as_str()),
-                )
-                .await;
+                close_wine_unshared(&watchdog_sessions, &watchdog_session).await;
                 return;
             }
         });
@@ -357,7 +356,7 @@ impl ScaleEngine for GamescopeScaleEngine {
         if let Some(name) = game_process {
             let detector_sessions = self.sessions.clone();
             let detector_sid = session.session_id.clone();
-            let detector_prefix = session.wine_prefix.clone();
+            let detector_session = session.clone();
             let root = watchdog;
             tokio::spawn(async move {
                 if !game_shows_up(&detector_sessions, &detector_sid, &name, root).await {
@@ -392,12 +391,7 @@ impl ScaleEngine for GamescopeScaleEngine {
                          （游戏内部退出／启动器交接），kotori 收尾整组进程"
                     );
                     terminate_session(root).await;
-                    close_wine_unshared(
-                        &detector_sessions,
-                        detector_prefix.as_deref(),
-                        Some(detector_sid.as_str()),
-                    )
-                    .await;
+                    close_wine_unshared(&detector_sessions, &detector_session).await;
                     return;
                 }
             });
@@ -410,6 +404,9 @@ impl ScaleEngine for GamescopeScaleEngine {
         let exists = self.sessions.read().await.contains_key(&session.session_id);
         if !exists {
             return Err(ScaleError::SessionNotFound(session.session_id.clone()));
+        }
+        if let Some(custom) = &session.custom {
+            return custom.stop().await;
         }
 
         // A watch-only session owns no process: dropping it *is* the stop.
@@ -427,17 +424,15 @@ impl ScaleEngine for GamescopeScaleEngine {
 
         // ...and the tree is still not the whole story: the same `winedevice.exe`
         // outlives the kill, so wine's server is closed for this prefix as well.
-        close_wine_unshared(
-            &self.sessions,
-            session.wine_prefix.as_deref(),
-            Some(session.session_id.as_str()),
-        )
-        .await;
+        close_wine_unshared(&self.sessions, session).await;
 
         Ok(())
     }
 
     async fn wait_session(&self, session: &ScaleSession) -> Result<(), ScaleError> {
+        if let Some(custom) = &session.custom {
+            return custom.wait().await;
+        }
         tracing::info!("Waiting for session {} to exit...", session.session_id);
         loop {
             if self.get_session(&session.session_id).await.is_none() {

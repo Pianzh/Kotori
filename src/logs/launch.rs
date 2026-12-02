@@ -7,6 +7,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use blake2::{Blake2b256, Digest};
@@ -21,7 +22,7 @@ const STDERR_OFFSET: u64 = STDOUT_OFFSET + CURSOR_BYTES + STREAM_BYTES as u64;
 
 pub(crate) struct LaunchLog {
     file: File,
-    note_len: AtomicUsize,
+    note_len: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for LaunchLog {
@@ -31,7 +32,14 @@ impl std::fmt::Debug for LaunchLog {
 }
 
 impl LaunchLog {
-    pub(crate) fn begin(dir: &Path, id: &str, direct: bool) -> Option<Self> {
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            note_len: self.note_len.clone(),
+        })
+    }
+
+    pub(crate) fn begin(dir: &Path, id: &str, mode: &str) -> Option<Self> {
         let create = || {
             let directory = private_directory(dir, true)?;
             let path = latest_path(&directory, id);
@@ -43,14 +51,9 @@ impl LaunchLog {
                 .open(&temp)?;
             let log = Self {
                 file,
-                note_len: AtomicUsize::new(0),
+                note_len: Arc::new(AtomicUsize::new(0)),
             };
             let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z");
-            let mode = if direct {
-                "Wine · 直接启动"
-            } else {
-                "gamescope + Wine"
-            };
             let publish = log
                 .write_note(&format!("{time} · {mode}\n"))
                 .and_then(|()| fs::rename(&temp, path));
@@ -69,7 +72,7 @@ impl LaunchLog {
     }
 
     fn write_note(&self, text: &str) -> io::Result<()> {
-        // 只有发起启动的任务写元信息；两个 relay 分别写自己的分区。
+        // 发起启动的任务先写元信息，成功启动后由监管任务续写；两个 relay 分别写自己的分区。
         let offset = self.note_len.load(Ordering::Relaxed);
         let bytes = text.as_bytes();
         let len = bytes.len().min(NOTE_BYTES - offset);

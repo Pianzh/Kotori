@@ -116,6 +116,7 @@ impl Daemon {
                     "gamescope_pid": s.gamescope_pid,
                     "process_name": s.process_name,
                     "watch_only": s.watch_only,
+                    "waiting_for_game": s.custom.as_ref().is_some_and(|custom| custom.pending()),
                     "elapsed_secs": s.started_at.elapsed().as_secs(),
                 }))
                 .collect::<Vec<_>>(),
@@ -182,11 +183,15 @@ impl Daemon {
     /// 密钥环问一次),不适合跟 `daemon.status` 一起每 3 秒轮询。
     pub(super) async fn rpc_env_report(&self) -> Result<Value, String> {
         // 拿一份快照就够了：探测要跑好几秒，别一直占着配置的读锁。
-        let (settings, gamescope_path) = {
+        let (settings, launch, wine) = {
             let config = self.config.read().await;
-            (config.sync.clone(), config.launch.gamescope_path.clone())
+            (
+                config.sync.clone(),
+                config.launch.clone(),
+                config.wine.clone(),
+            )
         };
-        let report = crate::platform::report(&settings, gamescope_path.as_deref()).await;
+        let report = crate::platform::report(&settings, &launch, &wine).await;
         serde_json::to_value(&report).map_err(|e| e.to_string())
     }
 

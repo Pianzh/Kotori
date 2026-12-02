@@ -1,165 +1,111 @@
-import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { TextEdit } from "std-widgets.slint";
 import { Tokens } from "../theme.slint";
 import { AccentButton, StdButton } from "../widgets/buttons.slint";
 import { GraphicsBoard } from "../state/graphics-board.slint";
 
-component DraftInput inherits Rectangle {
-    in-out property <string> text;
-    in property <bool> show-draft;
-    in property <bool> focus-on-open;
-    callback edited(string);
+export component GraphicsTextPreview inherits VerticalLayout {
+    in property <string> title;
+    in property <string> text;
 
-    init => { if root.focus-on-open { value-input.focus(); } }
-
-    horizontal-stretch: 1;
-    border-radius: Tokens.radius;
-    border-width: 1px;
-    border-color: value-input.has-focus ? Tokens.accent : Tokens.stroke;
-    background: Tokens.control;
-    value-scroll := ScrollView {
-        x: 8px;
-        y: 5px;
-        width: parent.width - 16px;
-        height: parent.height - 10px;
-        viewport-width: self.visible-width;
-        viewport-height: Math.max(self.visible-height, value-input.preferred-height);
-
-        value-input := TextInput {
-            width: value-scroll.visible-width;
-            height: value-scroll.viewport-height;
-            text <=> root.text;
-            accessible-label: "环境变量的新值";
-            accessible-value: root.show-draft || self.text == "" ? self.text : "••••";
-            read-only: GraphicsBoard.busy;
-            single-line: false;
-            wrap: char-wrap;
+    spacing: 6px;
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.title;
             color: Tokens.text;
-            input-type: root.show-draft ? InputType.text : InputType.password;
-            edited => { root.edited(self.text); }
-            cursor-position-changed(position) => {
-                if position.y + value-scroll.viewport-y > value-scroll.visible-height - 20px {
-                    value-scroll.viewport-y = value-scroll.visible-height - position.y - 20px;
-                }
-                if position.y + value-scroll.viewport-y < 0px {
-                    value-scroll.viewport-y = -position.y;
-                }
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            wrap: word-wrap;
+        }
+        copy-text := StdButton {
+            label: "复制整段";
+            button-width: 92px;
+            button-enabled: root.text != "";
+            clicked => {
+                let scroll-x = preview.viewport-x;
+                let scroll-y = preview.viewport-y;
+                preview.select-all();
+                preview.copy();
+                preview.clear-selection();
+                preview.viewport-x = scroll-x;
+                preview.viewport-y = scroll-y;
             }
         }
+    }
+    preview := TextEdit {
+        accessible-label: root.title;
+        text: root.text;
+        placeholder-text: "没有环境变量";
+        read-only: true;
+        height: 132px;
+        font-size: 12px;
+        wrap: char-wrap;
     }
 }
 
 export component GraphicsEditor inherits VerticalLayout {
     in property <bool> can-save;
-    private property <[string]> modes: ["set", "unset", "inherit"];
-    private property <string> draft;
-    private property <bool> show-draft: false;
-    private property <bool> focus-draft: false;
-    private property <int> draft-generation: 0;
-    private property <bool> saving-variable: false;
-    private property <bool> replaces-hidden: false;
-    private property <bool> managed: name-input.text != "" && name-input.text == GraphicsBoard.managed-wine-variable;
-
-    public function clear-value() {
-        root.draft = "";
-        root.show-draft = false;
-        root.focus-draft = false;
-        root.replaces-hidden = false;
-        // 新建输入控件，同时丢弃 TextInput 自己的撤销和重做记录。
-        root.draft-generation += 1;
-    }
-
-    public function edit(name: string, value: string, sensitive: bool, hidden: bool) {
-        name-input.text = name;
-        mode-input.current-index = 0;
-        root.clear-value();
-        root.draft = value;
-        root.show-draft = !sensitive;
-        root.replaces-hidden = hidden;
-        root.focus-draft = true;
-    }
-
-    private property <bool> busy: GraphicsBoard.busy;
-    changed busy => {
-        if !root.busy && root.saving-variable {
-            root.saving-variable = false;
-            if GraphicsBoard.error == "" {
-                root.clear-value();
-            }
-        }
-    }
+    private property <bool> dirty: GraphicsBoard.draft != GraphicsBoard.baseline;
 
     spacing: 8px;
-    HorizontalLayout {
-        spacing: 8px;
-        name-input := LineEdit {
-            accessible-label: "环境变量名";
-            placeholder-text: "变量名，例如 MESA_DEBUG";
-            enabled: !GraphicsBoard.busy;
-            horizontal-stretch: 1;
-        }
-        mode-input := ComboBox {
-            accessible-label: "变量操作";
-            model: ["设置值", "取消设置", "恢复继承"];
-            enabled: !GraphicsBoard.busy;
-            horizontal-stretch: 0;
-            selected => {
-                if self.current-index != 0 { root.clear-value(); }
-            }
-        }
-        AccentButton {
-            label: mode-input.current-index == 0 && root.draft == "" ? "保存空值" : "保存变量";
-            button-width: 96px;
-            button-enabled: root.can-save && name-input.text != "" && !root.managed;
-            clicked => {
-                root.show-draft = false;
-                root.saving-variable = true;
-                GraphicsBoard.save-variable(name-input.text, root.modes[mode-input.current-index],
-                    mode-input.current-index == 0 ? root.draft : "");
-            }
-        }
-    }
-
-    HorizontalLayout {
-        visible: mode-input.current-index == 0;
-        height: mode-input.current-index == 0 ? 62px : 0px;
-        spacing: 8px;
-        for generation in [root.draft-generation] : DraftInput {
-            text: root.draft;
-            edited(value) => { root.draft = value; }
-            show-draft: root.show-draft;
-            focus-on-open: root.focus-draft;
-        }
-        VerticalLayout {
-            alignment: start;
-            StdButton {
-                label: root.show-draft ? "隐藏并清空" : "显示输入";
-                button-width: 96px;
-                button-enabled: !GraphicsBoard.busy;
-                clicked => {
-                    if root.show-draft { root.clear-value(); }
-                    else { root.show-draft = true; }
-                }
-            }
-        }
+    Text {
+        text: "启动环境覆盖";
+        font-size: 13px;
+        font-weight: 600;
+        color: Tokens.text;
     }
     Text {
-        text: mode-input.current-index == 0 ? "保存空值会保留变量名，值为空。"
-            : mode-input.current-index == 1 ? "取消设置会从游戏启动环境移除此变量。"
-            : "恢复继承会移除自定义设置，改用守护进程环境。";
+        text: "每行写 KEY=VALUE；KEY= 设置为空值，unset KEY 从启动环境移除该变量。删除覆盖行可恢复继承。保存后从下次启动游戏生效。";
         font-size: 12px;
         color: Tokens.text-3;
         wrap: word-wrap;
     }
-    if root.replaces-hidden && mode-input.current-index == 0 : Text {
-        text: "原值已遮蔽，输入框未预填。请输入替换值；直接保存空值会清空原值。";
+    Text {
+        text: "多行值用 JSON 字符串表示，例如 KEY=\"第一行\\n第二行\"。";
         font-size: 12px;
         color: Tokens.text-3;
         wrap: word-wrap;
     }
-    if root.managed : Text {
-        text: "此变量由「Wine 目录（prefix）」管理，请在那一节修改。";
+    draft-input := TextEdit {
+        accessible-label: "启动环境覆盖";
+        text <=> GraphicsBoard.draft;
+        placeholder-text: "没有自定义覆盖";
+        read-only: !root.can-save;
+        height: 148px;
+        font-size: 12px;
+        wrap: char-wrap;
+    }
+    if root.dirty && GraphicsBoard.baseline != GraphicsBoard.overrides : Text {
+        text: "已保存的覆盖有更新。可继续保存草稿，或丢弃草稿并载入已保存版本。";
         font-size: 12px;
         color: Tokens.text-3;
         wrap: word-wrap;
+    }
+    if root.dirty && GraphicsBoard.error != "" : Text {
+        text: "操作失败：" + GraphicsBoard.error;
+        font-size: 12px;
+        color: Tokens.danger;
+        wrap: char-wrap;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        discard-draft := StdButton {
+            label: "丢弃草稿";
+            button-width: 96px;
+            button-enabled: root.can-save && root.dirty;
+            clicked => {
+                GraphicsBoard.baseline = GraphicsBoard.overrides;
+                GraphicsBoard.draft = GraphicsBoard.overrides;
+            }
+        }
+        save-draft := AccentButton {
+            label: "保存覆盖";
+            button-width: 96px;
+            button-enabled: root.can-save && root.dirty;
+            clicked => { GraphicsBoard.save-overrides(GraphicsBoard.baseline, GraphicsBoard.draft); }
+        }
     }
 }

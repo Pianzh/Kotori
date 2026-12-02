@@ -50,6 +50,7 @@ export component TextField inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder;
     in property <length> field-width: 240px;
+    in property <bool> field-enabled: true;
     // 密码框:B2 的 applicationKey、同步密码、主密码都要遮住 —— 这三样东西
     // 泄了就等于把备份交出去,而它们经常出现在投屏 / 截图里。
     in property <bool> password: false;
@@ -118,6 +119,7 @@ export component TextField inherits Rectangle {
     }
 
     ta := TouchArea {
+        enabled: root.field-enabled;
         mouse-cursor: pointer;
         clicked => { input.focus(); }
     }
@@ -135,6 +137,7 @@ export component TextField inherits Rectangle {
         opacity: 0;
     }
     input := TextInput {
+        enabled: root.field-enabled;
         x: 10px - root.shift;
         // 文本比框宽时把输入框本身也拉长：不然文字会在它自己的右边缘被切掉，
         // 而不是被外层的 `clip` 切 —— 那样挪 x 也没用。

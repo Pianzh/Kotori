@@ -9,6 +9,18 @@ use super::*;
 /// 游戏名的上限（按字符）。名字会变成 id，再变成云端路径的一段 —— 见 `rpc_game_create`。
 const MAX_GAME_NAME_CHARS: usize = 128;
 
+fn launcher_path(path: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    path.filter(|path| !path.as_os_str().is_empty())
+        .map(|path| {
+            if !path.is_file() {
+                return Err(format!("自定义启动文件不存在：{}", path.display()));
+            }
+            std::path::absolute(path)
+                .map_err(|error| format!("无法解析自定义启动文件路径：{error}"))
+        })
+        .transpose()
+}
+
 fn validate_root_save_patch(
     stored: &[crate::config::SavePath],
     incoming: &[crate::config::SavePath],
@@ -89,6 +101,7 @@ impl Daemon {
         };
 
         self.mutate_config(move |config| {
+            config.wine.runtime(new_game.wine_runtime.as_deref())?;
             // ⚠ **同一个 exe 只许有一条档案**(用户 2026-09-20 改的主意:从前是
             // 「警告但不阻止」,他后来认定它会给云同步留下说不清的坑 —— 版本历史
             // 按档案分开存、两条档案观测同一个进程。"能保证不出问题"之前,挡住更省事)。
@@ -124,34 +137,39 @@ impl Daemon {
             } else {
                 new_game.exe_path.clone()
             };
-            config.games.insert(
-                id.clone(),
-                crate::config::GameConfig {
-                    cloud_id: None,
-                    game_dir_mount,
-                    exe_mount,
-                    // 指纹与 `game::game_entry`（扫描那条路）同一个算法：见
-                    // `sync::fingerprint`。读不到（盘不在）就是 `None`，等配对扫描
-                    // 或者第一次上传时再补（`fill_fingerprints`）。
-                    exe_fingerprint: crate::sync::fingerprint::of_file(&new_game.exe_path),
-                    cloud_dir: None,
-                    cloud_rejected: Vec::new(),
-                    sync_enabled: true,
-                    cloud_conclusion: None,
-                    name: name.clone(),
-                    game_dir: stored_dir,
-                    exe_path: stored_exe,
-                    launch_args: Vec::new(),
-                    save_paths: Vec::new(),
-                    wine_prefix: None,
-                    // 默认开着自动追踪:用户自己起来的那一局也不漏(见 `GameConfig::auto_watch`)。
-                    auto_watch: true,
-                    direct_launch: false,
-                    process_name: None,
-                    scale_profile: crate::config::ScaleProfile::default_for(),
-                    created_at: chrono::Utc::now(),
-                },
-            );
+            let game = crate::config::GameConfig {
+                cloud_id: None,
+                game_dir_mount,
+                exe_mount,
+                // 指纹与 `game::game_entry`（扫描那条路）同一个算法：见
+                // `sync::fingerprint`。读不到（盘不在）就是 `None`，等配对扫描
+                // 或者第一次上传时再补（`fill_fingerprints`）。
+                exe_fingerprint: crate::sync::fingerprint::of_file(&new_game.exe_path),
+                cloud_dir: None,
+                cloud_rejected: Vec::new(),
+                sync_enabled: true,
+                cloud_conclusion: None,
+                name: name.clone(),
+                game_dir: stored_dir,
+                exe_path: stored_exe,
+                launch_args: Vec::new(),
+                save_paths: Vec::new(),
+                wine_prefix: None,
+                wine_runtime: new_game.wine_runtime,
+                custom_launcher: launcher_path(new_game.custom_launcher)?,
+                custom_launcher_enabled: new_game.custom_launcher_enabled,
+                // 默认开着自动追踪:用户自己起来的那一局也不漏(见 `GameConfig::auto_watch`)。
+                auto_watch: true,
+                direct_launch: false,
+                process_name: None,
+                scale_profile: crate::config::ScaleProfile::default_for(),
+                created_at: chrono::Utc::now(),
+            };
+            if game.custom_launcher_enabled {
+                let exe = game.resolved_exe_with(&table)?;
+                game.validate_custom_launcher(&exe)?;
+            }
+            config.games.insert(id.clone(), game);
             tracing::info!("game.create: {id}");
             Ok(json!({ "id": id, "name": name }))
         })
@@ -251,6 +269,9 @@ impl Daemon {
                 return Err(error);
             }
 
+            if let Some(runtime) = &patch.wine_runtime {
+                config.wine.runtime(runtime.as_deref())?;
+            }
             let game = config
                 .games
                 .get_mut(id)
@@ -366,6 +387,23 @@ impl Daemon {
             // `null` clears an optional field; an absent key leaves it alone.
             if let Some(prefix) = &patch.wine_prefix {
                 game.wine_prefix = prefix.clone();
+            }
+            if let Some(runtime) = patch.wine_runtime {
+                game.wine_runtime = runtime;
+            }
+            let changes_launcher_inputs = patch.custom_launcher.is_some()
+                || patch.custom_launcher_enabled.is_some()
+                || patch.exe_path.is_some()
+                || patch.exe_mount.is_some();
+            if let Some(path) = patch.custom_launcher {
+                game.custom_launcher = launcher_path(path)?;
+            }
+            if let Some(enabled) = patch.custom_launcher_enabled {
+                game.custom_launcher_enabled = enabled;
+            }
+            if game.custom_launcher_enabled && changes_launcher_inputs {
+                let exe = game.resolved_exe()?;
+                game.validate_custom_launcher(&exe)?;
             }
             if let Some(process_name) = &patch.process_name {
                 game.process_name = process_name.clone().filter(|name| !name.trim().is_empty());

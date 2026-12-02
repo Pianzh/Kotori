@@ -44,10 +44,19 @@ exit 33
         "gamescope|missing|"
     );
     fixture.rpc("game.update", json!({"id":id, "direct_launch":true}));
-    fixture.rpc(
-        "launch.graphics_set",
-        json!({"name":"TEST_INHERITED", "mode":"inherit", "value":""}),
+    let text = fixture.rpc("launch.graphics_text", json!({}));
+    let baseline = text["result"]["overrides"].as_str().unwrap();
+    let inherited = text["result"]["environment"].as_str().unwrap();
+    assert!(
+        inherited
+            .lines()
+            .any(|line| line == "TEST_INHERITED=original")
     );
+    let saved = fixture.rpc(
+        "launch.graphics_text_set",
+        json!({"baseline":baseline,"draft":"TEST_EMPTY="}),
+    );
+    assert!(saved.get("error").is_none(), "{:?}", saved.get("error"));
     fixture.rpc("game.launch", json!({"id":id}));
     assert_eq!(std::fs::read_to_string(&probe).unwrap(), "wine|original|");
 }

@@ -62,7 +62,7 @@ async fn a_rule_change_is_published_then_verified_on_a_second_daemon() {
     install(&root_b, &mut game);
     second_config.games.insert(b.clone(), game);
     let second = daemon(&fake, second_config, "b.toml");
-    let report = second.sync_pull_before_launch(&b).await.unwrap();
+    let report = second.sync_pull_before_launch(&b, None).await.unwrap();
     assert_eq!(report["decision"], "adopt_baseline", "{report}");
     assert_eq!(report["settled"], true, "{report}");
     let old_second = baseline::load(&b).unwrap();
@@ -75,7 +75,7 @@ async fn a_rule_change_is_published_then_verified_on_a_second_daemon() {
         .await
         .unwrap();
     assert_eq!(baseline::load(&a), Some(previous.clone()));
-    let report = first.sync_pull_before_launch(&a).await.unwrap();
+    let report = first.sync_pull_before_launch(&a, None).await.unwrap();
     assert_eq!(report["decision"], "upload_later", "{report}");
     fs::write(root_a.join("current.sav"), b"new from a").unwrap();
     assert!(matches!(
@@ -95,13 +95,13 @@ async fn a_rule_change_is_published_then_verified_on_a_second_daemon() {
         .await
         .unwrap();
     fs::write(root_b.join("retired.sav"), b"edited on b").unwrap();
-    let report = second.sync_pull_before_launch(&b).await.unwrap();
+    let report = second.sync_pull_before_launch(&b, None).await.unwrap();
     assert_eq!(report["ask"]["kind"], "both_changed", "{report}");
     assert_eq!(baseline::load(&b), Some(old_second));
     assert_eq!(fs::read(root_b.join("current.sav")).unwrap(), b"initial");
 
     fs::write(root_b.join("retired.sav"), b"keep me").unwrap();
-    let report = second.sync_pull_before_launch(&b).await.unwrap();
+    let report = second.sync_pull_before_launch(&b, None).await.unwrap();
     assert_eq!(report["decision"], "pull", "{report}");
     assert_eq!(report["settled"], true, "{report}");
     assert_eq!(

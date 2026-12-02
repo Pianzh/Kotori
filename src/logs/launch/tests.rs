@@ -19,7 +19,7 @@ impl Drop for Scratch {
 #[test]
 fn long_streams_keep_the_last_error_and_stay_bounded() {
     let dir = Scratch::new();
-    let log = LaunchLog::begin(&dir.0, "id", true).unwrap();
+    let log = LaunchLog::begin(&dir.0, "id", "Wine · 直接启动").unwrap();
     let mut bytes = b"EARLIEST-OUTPUT\n".to_vec();
     bytes.extend(b"a noisy diagnostic line\n".repeat(8000));
     bytes.extend(b"FINAL-ERROR: game could not start");
@@ -38,7 +38,7 @@ fn long_streams_keep_the_last_error_and_stay_bounded() {
 #[test]
 fn interrupted_write_preserves_committed_tail() {
     let dir = Scratch::new();
-    let log = LaunchLog::begin(&dir.0, "id", true).unwrap();
+    let log = LaunchLog::begin(&dir.0, "id", "Wine · 直接启动").unwrap();
     let mut bytes = b"a noisy diagnostic line\n".repeat(5000);
     bytes.extend(b"last committed message\n");
     copy_stream(bytes.as_slice(), io::sink(), &log.file, STDOUT_OFFSET).unwrap();
@@ -54,8 +54,8 @@ fn interrupted_write_preserves_committed_tail() {
 fn previous_writer_cannot_override_latest_and_paths_are_fixed() {
     let dir = Scratch::new();
     let id = "../../arbitrary-file";
-    let first = LaunchLog::begin(&dir.0, id, true).unwrap();
-    let second = LaunchLog::begin(&dir.0, id, false).unwrap();
+    let first = LaunchLog::begin(&dir.0, id, "Wine · 直接启动").unwrap();
+    let second = LaunchLog::begin(&dir.0, id, "gamescope + Wine").unwrap();
     copy_stream(
         &b"second stdout"[..],
         io::sink(),

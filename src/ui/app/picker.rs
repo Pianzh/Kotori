@@ -7,6 +7,33 @@
 use super::*;
 
 impl App {
+    pub(super) fn launch_pick_request(&self, target: PathTarget) -> crate::picker::Request {
+        use crate::picker::Request;
+
+        match target {
+            PathTarget::WineRuntime(_) => {
+                let draft = self.wine_runtime_form.draft.as_ref();
+                if let Some(draft) = draft.filter(|draft| draft.kind == WineRuntimeKind::Proton) {
+                    Request::folder("选择 Proton 目录", existing_dir(&draft.path))
+                } else {
+                    Request::file(
+                        "选择 Wine 可执行文件",
+                        draft.and_then(|draft| parent_dir(&draft.path)),
+                    )
+                }
+            }
+            PathTarget::CustomLauncher(_) => {
+                let start = self.draft.as_ref().and_then(|draft| {
+                    parent_dir(&draft.launch_setup.custom_launcher)
+                        .or_else(|| parent_dir(&draft.exe))
+                        .or_else(|| existing_dir(&draft.game_dir))
+                });
+                Request::file("选择自定义启动文件", start)
+            }
+            _ => unreachable!("不是运行时或自定义启动文件"),
+        }
+    }
+
     /// 对话框里挑回来的路径,填进对应的那个框。
     ///
     /// 单游戏设置页的目标还要多做两件事:值写进 `draft`(⚠ 路径那一组**不自动保存**,
@@ -37,6 +64,23 @@ impl App {
                 self.wine_prefix_input = text;
                 // 用户亲手选的路径不许被随后回来的 `wine.status` 盖掉。
                 self.wine_prefix_dirty = true;
+            }
+            PathTarget::WineRuntime(editor) => {
+                let form = &mut self.wine_runtime_form;
+                if self.tab == Tab::Settings
+                    && editor == form.editor_generation
+                    && let Some(draft) = &mut form.draft
+                {
+                    draft.path = text;
+                }
+            }
+            PathTarget::CustomLauncher(view) => {
+                if view == self.refresh.view_generation
+                    && let Some(draft) = &mut self.draft
+                {
+                    draft.launch_setup.custom_launcher = text;
+                    self.launch_save_message = None;
+                }
             }
             // 两个"程序位置"是 `[sync]` 里的设置项，所以它们和 bucket 那些一样是**表单
             // 的一部分**（随「保存设置」一起提交），只是另有一个浏览按钮帮着填。

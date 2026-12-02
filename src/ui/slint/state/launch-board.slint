@@ -1,0 +1,51 @@
+export struct WineRuntimeRow {
+    id: string,
+    name: string,
+    kind: string,
+    path: string,
+    is-default: bool,
+}
+
+export global WineRuntimesBoard {
+    in property <[WineRuntimeRow]> rows;
+    in property <bool> system-default;
+    in property <bool> available;
+    in property <bool> busy;
+    in property <bool> loaded;
+    in property <bool> editing;
+    in property <bool> editing-existing;
+    in property <bool> proton;
+    in-out property <string> name;
+    in-out property <string> path;
+    in property <string> message;
+    in property <bool> message-ok;
+    callback reload();
+    callback edit(string);
+    callback cancel();
+    callback name-edited(string);
+    callback select-kind(bool);
+    callback path-edited(string);
+    callback browse();
+    callback save();
+    callback delete(string);
+    callback choose-default(string);
+}
+
+export global GameLaunchBoard {
+    in property <[string]> runtime-labels;
+    in property <[string]> runtime-ids;
+    in-out property <int> runtime-index;
+    in-out property <string> path;
+    in-out property <bool> launcher-enabled;
+    in property <bool> launcher-saved-enabled;
+    out property <bool> show-standard-launch-notes: launcher-enabled || launcher-saved-enabled;
+    in property <bool> dirty;
+    in property <string> message;
+    in property <bool> message-ok;
+    callback load-runtimes();
+    callback choose-runtime(string);
+    callback path-edited(string);
+    callback toggle-launcher(bool);
+    callback browse();
+    callback save();
+}

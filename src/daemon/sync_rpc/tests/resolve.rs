@@ -14,7 +14,7 @@ async fn switching_one_game_off_stops_its_automatic_sync_only() {
 
     // 开着（默认）：启动前那条路会去干活（这里凭据是齐的，所以给得出回话）。
     assert!(
-        daemon.sync_pull_before_launch("demo").await.is_some(),
+        daemon.sync_pull_before_launch("demo", None).await.is_some(),
         "开关开着时，启动前该走同步那条路"
     );
 
@@ -30,7 +30,7 @@ async fn switching_one_game_off_stops_its_automatic_sync_only() {
 
     // 自动取回：一个字都不做（回话是 `None` = 没什么可报的）。
     assert!(
-        daemon.sync_pull_before_launch("demo").await.is_none(),
+        daemon.sync_pull_before_launch("demo", None).await.is_none(),
         "关掉之后不许自动取回"
     );
 

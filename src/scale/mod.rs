@@ -25,6 +25,7 @@ pub mod action;
 #[cfg(unix)]
 pub mod args;
 // 直接启动与纯观测:两个引擎(Linux 的 gamescope、Windows 的空后端)共用。
+mod custom;
 pub mod direct;
 #[cfg(unix)]
 pub mod gamescope;
@@ -75,6 +76,10 @@ pub struct LaunchSpec<'a> {
     pub game_id: &'a str,
     /// Executable to run (through wine). Unused for a watch session.
     pub exe: &'a str,
+    /// 用户指定的外部启动程序，按原路径以零个参数执行。
+    pub custom_launcher: Option<&'a Path>,
+    #[cfg(unix)]
+    pub runtime: Option<&'a crate::wine::runtime::RuntimeLaunch>,
     /// Extra arguments for that executable.
     pub args: &'a [String],
     /// Working directory — the game root, so the game finds its own assets and
@@ -171,6 +176,10 @@ pub enum SessionKind {
     /// session whose process never appeared: nothing ran, so there is nothing
     /// worth syncing.
     Ended,
+    /// A custom launcher never produced an observable target process.
+    Failed,
+    /// The pending custom launch was stopped before the game was observed.
+    Cancelled,
 }
 
 /// A live session: either a game kotori launched, or a process it only watches.
@@ -230,7 +239,11 @@ pub struct ScaleSession {
     ///
     /// `None` for watch-only sessions: kotori launched nothing, so it has no
     /// business shutting down a prefix the user may be using themselves.
+    #[cfg_attr(windows, allow(dead_code))]
     pub wine_prefix: Option<PathBuf>,
+    /// 本局启动时选定的 wineserver，供退出时使用。
+    #[cfg(unix)]
+    pub wineserver: Option<PathBuf>,
     /// True when kotori did not launch the game, only watched it.
     pub watch_only: bool,
     /// True when the game was launched **without** gamescope (user choice on
@@ -238,6 +251,7 @@ pub struct ScaleSession {
     /// session are refused: there is no gamescope to talk to.
     #[cfg_attr(windows, allow(dead_code))]
     pub direct: bool,
+    pub(crate) custom: Option<custom::Supervisor>,
 }
 
 /// Current scaling status
@@ -262,10 +276,6 @@ pub enum ScaleError {
     #[error("gamescope failed to start: {0}")]
     #[cfg(unix)]
     GamescopeStartFailed(String),
-
-    #[error("wine not found")]
-    #[cfg(unix)]
-    WineNotFound,
 
     /// 直接启动(无 gamescope)时游戏没能跑起来:路径不对、缺 DLL、起来就退。
     #[error("游戏启动失败：{0}")]

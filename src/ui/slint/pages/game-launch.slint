@@ -5,13 +5,20 @@
 // 那一局怎么发现**(自动追踪)。它们互不相干,界面上也刻意分成两组。
 
 import { Divider, RevealItem } from "../widgets/base.slint";
+import { StdButton } from "../widgets/buttons.slint";
 import { Tokens } from "../theme.slint";
 import { Switch, TextField } from "../widgets/controls.slint";
 import { ProcessPickerState } from "../widgets/process-picker.slint";
 import { CardRow, Group, SectionTitle } from "../widgets/card.slint";
+import { GameLaunchOptions } from "game-launch-options.slint";
+import { GameLaunchBoard } from "../state/launch-board.slint";
 
 export component GameLaunchGroup inherits VerticalLayout {
     in property <bool> revealed: false;
+    in property <bool> is-windows;
+    in property <bool> browse-enabled;
+    in property <bool> saving;
+    private property <bool> options-open: false;
     // 启动方式(直接启动)与自动追踪,由 render 从草稿推;Switch 只上报"用户点了"。
     in property <bool> game-direct-launch: false;
     in property <bool> game-auto-watch: false;
@@ -32,7 +39,18 @@ export component GameLaunchGroup inherits VerticalLayout {
             revealed: root.revealed;
             step: 2;
             bottom: 8px;
-            SectionTitle { text: "启动方式"; }
+            HorizontalLayout {
+                spacing: 8px;
+                SectionTitle { text: "启动方式"; horizontal-stretch: 1; }
+                launch-options := StdButton {
+                    label: root.options-open ? "收起启动设置" : "启动设置…";
+                    button-width: 116px;
+                    clicked => {
+                        root.options-open = !root.options-open;
+                        if root.options-open && !root.is-windows { GameLaunchBoard.load-runtimes(); }
+                    }
+                }
+            }
         }
         RevealItem {
             revealed: root.revealed;
@@ -41,7 +59,11 @@ export component GameLaunchGroup inherits VerticalLayout {
             Group {
                 CardRow {
                     title: "直接启动（不走缩放）";
-                    description: "不套 gamescope 直接跑，运行时缩放对这一局不可用。Linux 上直接跑 wine，Windows 上本来就是这样。退出后照常上传存档。";
+                    description: GameLaunchBoard.show-standard-launch-notes
+                        ? "仅在普通启动时生效。自定义启动文件始终直接执行。"
+                        : root.is-windows
+                        ? "直接执行游戏。退出后照常上传存档。"
+                        : "跳过 gamescope 和缩放。退出后照常上传存档。";
                     Switch {
                         // `game-direct-launch` 是 in 属性(render 从草稿推),
                         // 不能 <=> 双向链;点了发消息,新值下一帧推回来。
@@ -52,7 +74,9 @@ export component GameLaunchGroup inherits VerticalLayout {
                 Divider { }
                 CardRow {
                     title: "启动参数";
-                    description: "启动时接在这个 exe 后面，如 -nojapanese。参数之间用空格分隔，不需要就留空。";
+                    description: GameLaunchBoard.show-standard-launch-notes
+                        ? "仅在普通启动时传给游戏 exe。自定义启动文件不会收到这里的参数。"
+                        : "普通启动时传给游戏 exe，如 -nojapanese。参数用空格分隔。";
                     TextField {
                         field-width: 340px;
                         text <=> root.launch-args;
@@ -60,16 +84,16 @@ export component GameLaunchGroup inherits VerticalLayout {
                         placeholder: "留空＝不带参数";
                     }
                 }
-                Divider { }
-                VerticalLayout {
-                    padding: 16px;
-                    Text {
-                        text: "这一组管 Kotori 怎么把它跑起来。游戏不是从这里启动的，下面「自动追踪」照样算数。";
-                        font-size: 11px;
-                        color: Tokens.text-3;
-                        wrap: word-wrap;
-                    }
-                }
+            }
+        }
+        if root.options-open : RevealItem {
+            revealed: root.revealed;
+            step: 2;
+            bottom: 24px;
+            GameLaunchOptions {
+                is-windows: root.is-windows;
+                browse-enabled: root.browse-enabled;
+                saving: root.saving;
             }
         }
 

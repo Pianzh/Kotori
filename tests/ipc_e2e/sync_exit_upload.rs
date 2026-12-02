@@ -64,6 +64,7 @@ fn spawn_watched_game(
     exe: &std::path::Path,
 ) -> std::process::Child {
     std::fs::copy("/bin/sleep", exe).expect("copy /bin/sleep");
+    crate::helpers::warm_up(exe, "0");
     let child = std::process::Command::new(exe)
         .arg("30")
         .spawn()

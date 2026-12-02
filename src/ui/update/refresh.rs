@@ -8,7 +8,7 @@ pub(in crate::ui) struct RefreshState {
     observed_at: Option<Instant>,
     library_generation: u64,
     sync_generation: u64,
-    pub(super) view_generation: u64,
+    pub(in crate::ui) view_generation: u64,
     pub(in crate::ui) detail_baseline: Option<UiGame>,
     pub(in crate::ui) auto_baseline: Option<Draft>,
     pub(in crate::ui) detail_seed: u64,
@@ -118,6 +118,7 @@ impl App {
                     || draft.exe != draft.exe_original
                     || draft.path_group_changed()
                     || draft.save_paths_changed()
+                    || draft.launch_setup != draft.launch_setup_original
                     || draft.root_save_editor.conversion.is_some()
                     || !self.refresh.auto_baseline.as_ref().map_or_else(
                         || draft.auto_fields_match(&Draft::from_game(baseline)),
@@ -152,6 +153,7 @@ impl App {
                 && fresh.save_paths == draft.save_paths
                 && fresh.game_dir_mount == draft.game_dir_mount
                 && fresh.exe_mount == draft.exe_mount
+                && fresh.launch_setup == draft.launch_setup
             {
                 draft.root_save_editor = fresh.root_save_editor;
                 return;

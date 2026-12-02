@@ -12,4 +12,5 @@ pub(in crate::ui) const MAX_AUTO_RETRIES: u32 = 5;
 pub struct SessionInfo {
     pub session_id: String,
     pub watch_only: bool,
+    pub waiting_for_game: bool,
 }
