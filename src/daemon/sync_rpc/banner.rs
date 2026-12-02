@@ -150,15 +150,8 @@ impl Daemon {
             )
         };
         let (mtime_ms, local_empty, problem) = match &targets {
-            Ok(targets) => match archive::local_mtime_ms(targets) {
-                // 「本地为空」= **所有存档位置都不在**。空**目录**（位置在、里面一个文件都没有）
-                // 也会给出 `mtime_ms == 0`，但那是"位置配好了、游戏还没写过存档" —— 与
-                // "位置本身不在"（盘没插）不是一件事，不当作空的。
-                Ok(value) => (
-                    value,
-                    value == 0 && targets.iter().all(|target| !target.local.is_dir()),
-                    None,
-                ),
+            Ok(targets) => match archive::probe_local(targets) {
+                Ok(local) => (local.mtime_ms, local.empty, None),
                 Err(error) => (0, false, Some(format!("读不到本机存档的状态（{error}）"))),
             },
             Err(error) => (0, false, Some(error.clone())),
@@ -196,7 +189,7 @@ impl Daemon {
             || baseline
                 .as_ref()
                 .is_some_and(|old| old.save_paths.is_some());
-        let local_digest = (problem.is_none() && !scoped)
+        let local_digest = (problem.is_none() && !local_empty && !scoped)
             .then(|| {
                 self.sync
                     .digests
@@ -204,12 +197,38 @@ impl Daemon {
                     .or_else(|| baseline.as_ref().map(|b| b.digest.clone()))
             })
             .flatten();
-        let decision = match &problem {
+        let decision = match (&problem, &cloud) {
             // 连"本机现在长什么样"都读不到 ⇒ 什么都不做（与启动前那条路同一个方向）。
-            Some(problem) => Decision::NoSync {
+            (Some(problem), _) => Decision::NoSync {
                 reason: problem.clone(),
             },
-            None => decision::decide_scoped(
+            (
+                None,
+                CloudNow::Known {
+                    key,
+                    stamp,
+                    digest,
+                    scope,
+                },
+            ) if local_empty => {
+                let configured = targets.as_ref().expect("已成功读取本机目标");
+                if key != &cloud_key || digest.is_none() || !sync::is_snapshot(stamp) {
+                    Decision::NoSync {
+                        reason: "云端存档版本或绑定无法确认".into(),
+                    }
+                } else {
+                    match super::background::transfer::empty_restore::restore_targets(
+                        configured,
+                        scope.as_ref(),
+                    ) {
+                        Ok(_) => Decision::Pull {
+                            stamp: stamp.clone(),
+                        },
+                        Err(reason) => Decision::NoSync { reason },
+                    }
+                }
+            }
+            (None, _) => decision::decide_scoped(
                 &LocalState {
                     mtime_ms,
                     digest: local_digest.as_deref(),
@@ -221,7 +240,7 @@ impl Daemon {
             ),
         };
         let problem = problem.or_else(|| match &decision {
-            Decision::NoSync { reason } if scoped => Some(reason.clone()),
+            Decision::NoSync { reason } if scoped || local_empty => Some(reason.clone()),
             _ => None,
         });
         Snapshot {

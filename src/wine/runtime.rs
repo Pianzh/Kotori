@@ -43,24 +43,43 @@ fn selected<'a>(
 /// 只计算路径。启动、存档预览和同步都可以在 pfx 首次建立之前调用。
 /// 显式路径可以直接指向 `pfx`，其余路径按 compatdata 根处理。初始化检查已有的普通 Wine 前缀。
 #[cfg(unix)]
-pub fn resolve_prefix_for_game(game: &GameConfig, config: &Config) -> Option<PathBuf> {
-    if game.custom_launcher_enabled
-        || selected(&config.wine, game).ok().flatten()?.kind != WineRuntimeKind::Proton
-    {
+pub fn resolve_prefix_for_game(
+    game: &GameConfig,
+    config: &Config,
+) -> Option<(PathBuf, super::PrefixSource)> {
+    use super::PrefixSource;
+    if game.custom_launcher_enabled {
         return None;
     }
+    let runtime = selected(&config.wine, game).ok().flatten()?;
+    let binding = runtime
+        .prefix
+        .as_ref()
+        .filter(|p| !p.as_os_str().is_empty());
+    let game_prefix = game
+        .wine_prefix
+        .as_ref()
+        .filter(|p| !p.as_os_str().is_empty());
+    if runtime.kind == WineRuntimeKind::Wine {
+        return game_prefix
+            .map(|p| (p.clone(), PrefixSource::Game))
+            .or_else(|| binding.map(|p| (p.clone(), PrefixSource::Runtime)));
+    }
 
-    if let Some(prefix) = [&game.wine_prefix, &config.wine.prefix]
-        .into_iter()
-        .flatten()
-        .find(|prefix| !prefix.as_os_str().is_empty())
-    {
+    if let Some(prefix) = game_prefix.or(binding).or_else(|| {
+        config
+            .wine
+            .prefix
+            .as_ref()
+            .filter(|p| !p.as_os_str().is_empty())
+    }) {
         let prefix = absolute_path(prefix);
-        return Some(if prefix.ends_with("pfx") {
+        let pfx = if prefix.ends_with("pfx") {
             prefix
         } else {
             prefix.join("pfx")
-        });
+        };
+        return Some((pfx, PrefixSource::Proton));
     }
 
     // 有些调用点持有档案的 clone。先找原对象，再按建档时间与原始 exe 路径认回同一条。
@@ -89,7 +108,7 @@ pub fn resolve_prefix_for_game(game: &GameConfig, config: &Config) -> Option<Pat
             ));
         }
     }
-    Some(base.join("pfx"))
+    Some((base.join("pfx"), PrefixSource::Proton))
 }
 
 #[cfg(unix)]

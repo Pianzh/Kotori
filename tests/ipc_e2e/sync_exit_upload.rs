@@ -115,11 +115,21 @@ fn an_exit_with_the_switch_off_explains_itself_in_the_status() {
     let packages = remote.join(format!("games/{id}"));
 
     // 先手动传一版，于是界面上有一条"上传成功" —— 用户看到的就是这个状态。
+    std::fs::write(saves.join("save.dat"), b"initial progress").unwrap();
+    let uploaded = fixture.rpc("sync.now", json!({ "id": id }));
+    assert_eq!(uploaded["result"]["ok"], true, "{uploaded}");
     assert_eq!(
-        fixture.rpc("sync.now", json!({ "id": id }))["result"]["ok"],
-        true
+        uploaded["result"]["games"][0]["locations"][0]["action"], "uploaded",
+        "{uploaded}"
     );
     assert_eq!(cloud_packages(&packages).len(), 1, "先有第一版");
+    let bound = game_in_status(&fixture, &id);
+    assert!(
+        bound["cloud_id"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()),
+        "{bound}"
+    );
 
     // 用户把这一款的参与开关关掉。
     let response = fixture.rpc("game.update", json!({ "id": id, "sync_enabled": false }));

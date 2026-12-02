@@ -39,6 +39,9 @@ pub struct WineRuntime {
     pub name: String,
     pub kind: WineRuntimeKind,
     pub path: PathBuf,
+    /// 省略时沿用 `[wine].prefix` 及原有自动选择规则。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

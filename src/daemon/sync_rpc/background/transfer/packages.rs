@@ -7,6 +7,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod install;
+use install::install_new;
+
 pub(super) struct Scratch(PathBuf);
 
 impl Scratch {
@@ -159,6 +162,39 @@ impl VerifiedVersion {
         targets: &[SaveTarget],
         baseline: &Self,
     ) -> Result<StagedPull, String> {
+        self.stage(targets, Some(baseline))
+    }
+
+    pub(super) fn restore_empty(&self, targets: &[SaveTarget]) -> Result<(), String> {
+        self.matches_locations(targets)?;
+        for (index, target) in targets.iter().enumerate() {
+            if targets[..index].iter().any(|other| {
+                target.local.starts_with(&other.local) || other.local.starts_with(&target.local)
+            }) {
+                return Err("本机存档目录互相重叠，未恢复云端存档".into());
+            }
+            for rule in target.root_rules.iter().flatten() {
+                if let crate::config::RootSaveRule::File { path } = rule
+                    && !self.files[&target.key].contains_key(path)
+                {
+                    return Err(format!("云端版本缺少白名单内必需的文件：{path}"));
+                }
+            }
+        }
+        let staged = self.stage(targets, None)?;
+        for target in targets {
+            sync::root_whitelist::create_directories(&target.local)?;
+            for rule in target.root_rules.iter().flatten() {
+                if let crate::config::RootSaveRule::Folder { path } = rule {
+                    sync::root_whitelist::create_directories(&target.local.join(path))?;
+                }
+            }
+        }
+        staged.apply()?;
+        self.matches_local(targets)
+    }
+
+    fn stage(&self, targets: &[SaveTarget], baseline: Option<&Self>) -> Result<StagedPull, String> {
         let plan = self.plan(targets)?;
         let mut staged = Vec::new();
         // 先把所有替换文件放到目标卷上，校验和复制失败都不会动旧文件。
@@ -168,14 +204,16 @@ impl VerifiedVersion {
                 .find(|target| target.key == entry.key)
                 .expect("存档位置已核对");
             let destination = checked_destination(target, &entry.path)?;
-            staged.push(StagedFile::new(
+            let mut file = StagedFile::new(
                 destination,
                 &archive::unpacked_file_path(&self.scratch.0, &entry.name())?,
                 entry.mtime_ms,
-                baseline.files[&entry.key].get(&entry.path).cloned(),
-                target.root_rules.is_some(),
+                baseline.and_then(|old| old.files[&entry.key].get(&entry.path).cloned()),
+                target.root_rules.is_some() || baseline.is_none(),
                 self.files[&entry.key][&entry.path].clone(),
-            )?);
+            )?;
+            file.only_create = baseline.is_none();
+            staged.push(file);
         }
         Ok(StagedPull(staged))
     }
@@ -234,6 +272,7 @@ struct StagedFile {
     keep_backup: bool,
     expected_hash: Option<String>,
     root_whitelist: bool,
+    only_create: bool,
     new_hash: String,
 }
 
@@ -266,6 +305,7 @@ impl StagedFile {
             keep_backup: false,
             expected_hash,
             root_whitelist,
+            only_create: false,
             new_hash,
         };
         file.check_parent()?;
@@ -310,9 +350,15 @@ impl StagedFile {
             }
             _ => return Err(format!("存档位置已变化：{}", self.destination.display())),
         }
-        fs::rename(&self.temp, &self.destination)
-            .map_err(|error| format!("无法更新 {}：{error}", self.destination.display()))?;
-        self.has_temp = false;
+        if self.only_create {
+            // 安装期间新写入的存档也不能被覆盖。暂存文件和目标在同一目录。
+            self.has_temp = install_new(&self.temp, &self.destination)
+                .map_err(|error| format!("无法恢复 {}：{error}", self.destination.display()))?;
+        } else {
+            fs::rename(&self.temp, &self.destination)
+                .map_err(|error| format!("无法更新 {}：{error}", self.destination.display()))?;
+            self.has_temp = false;
+        }
         self.installed = true;
         Ok(())
     }

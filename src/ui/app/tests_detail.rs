@@ -71,6 +71,39 @@ fn wine_runtime_picker_switches_from_file_to_directory_and_ignores_old_dialogs()
     assert!(!draft.save_params().contains_key("id"));
 }
 
+#[cfg(unix)]
+#[test]
+fn runtime_prefix_picker_edits_only_the_prefix_and_clear_discards_an_old_pick() {
+    use crate::picker::Want;
+
+    let (mut app, _) = App::new();
+    app.tab = Tab::Settings;
+    app.wine_runtime_form.catalog = Some(WineRuntimeCatalog::default());
+    app.update(Message::WineRuntimeEdit(WineRuntimeEdit::Open(
+        String::new(),
+    )));
+    let wine = PathTarget::WineRuntimePrefix(app.wine_runtime_form.editor_generation);
+    assert_eq!(app.pick_request(wine).want, Want::Folder);
+    app.update(Message::WineRuntimeEdit(WineRuntimeEdit::Kind(true)));
+    app.update(Message::WineRuntimeEdit(WineRuntimeEdit::Path(
+        "/opt/proton".into(),
+    )));
+    let proton = PathTarget::WineRuntimePrefix(app.wine_runtime_form.editor_generation);
+    assert_eq!(app.pick_request(proton).want, Want::Folder);
+    app.apply_picked_path(proton, Path::new("/compat/game/pfx"));
+    let draft = app.wine_runtime_form.draft.as_ref().unwrap();
+    assert_eq!(draft.prefix.as_deref(), Some("/compat/game/pfx"));
+    assert_eq!(draft.path, "/opt/proton");
+
+    app.update(Message::WineRuntimeEdit(WineRuntimeEdit::Prefix(
+        String::new(),
+    )));
+    app.apply_picked_path(proton, Path::new("/compat/stale/pfx"));
+    let draft = app.wine_runtime_form.draft.as_ref().unwrap();
+    assert_eq!(draft.prefix, None);
+    assert_eq!(draft.save_params().get("prefix"), Some(&Value::Null));
+}
+
 /// 「浏览…」挑回来的路径要落到**它自己那个**目标上,并且该自动保存的立刻挂上。
 ///
 /// 串了目标的话,用户会在另一个框里看到刚挑的路径 —— 而那种错误在编译期完全看不出来。

@@ -48,6 +48,32 @@ component RuntimeEditor inherits VerticalLayout {
         browse-clicked => { WineRuntimesBoard.browse(); }
     }
     HorizontalLayout {
+        spacing: 8px;
+        PathField {
+            field-width: 310px;
+            field-enabled: root.can-write;
+            text <=> WineRuntimesBoard.prefix;
+            placeholder: "运行时 prefix（可选）";
+            edited(value) => { WineRuntimesBoard.prefix-edited(value); }
+            browse-enabled: root.browse-enabled && root.can-write;
+            browse-clicked => { WineRuntimesBoard.browse-prefix(); }
+        }
+        StdButton {
+            label: "清除";
+            button-width: 92px;
+            button-enabled: root.can-write && WineRuntimesBoard.prefix != "";
+            clicked => { WineRuntimesBoard.prefix-edited(""); }
+        }
+    }
+    Text {
+        text: WineRuntimesBoard.proton
+            ? "prefix 可填 compatdata 或其中 pfx 的完整路径。留空并保存可恢复默认。"
+            : "prefix 可填 Wine 前缀的完整路径。留空并保存可恢复默认。";
+        color: Tokens.text-3;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
         alignment: end;
         spacing: 8px;
         StdButton {
@@ -73,7 +99,7 @@ export component WineRuntimesSettings inherits Group {
 
     CardRow {
         title: "Wine 与 Proton 运行时";
-        description: "全局默认项用于选择「跟随全局」的游戏。";
+        description: "选了「跟随全局」的游戏使用全局默认项。prefix 按单游戏 → 运行时 → 全局设置 → 自动默认取值。";
         HorizontalLayout {
             spacing: 8px;
             StdButton {
@@ -98,7 +124,8 @@ export component WineRuntimesSettings inherits Group {
         Divider { }
         CardRow {
             title: "系统 Wine";
-            description: WineRuntimesBoard.system-default ? "当前全局默认" : "使用系统安装的 Wine";
+            description: (WineRuntimesBoard.system-default ? "当前全局默认" : "使用系统安装的 Wine")
+                + "\nprefix：沿用默认";
             StdButton {
                 label: "设为默认";
                 button-width: 84px;
@@ -111,7 +138,7 @@ export component WineRuntimesSettings inherits Group {
         Divider { }
         CardRow {
             title: row.name + " · " + row.kind + (row.is-default ? " · 全局默认" : "");
-            description: row.path;
+            description: row.path + "\nprefix：" + (row.prefix == "" ? "沿用默认" : row.prefix);
             HorizontalLayout {
                 spacing: 8px;
                 StdButton {

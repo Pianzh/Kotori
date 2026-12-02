@@ -15,6 +15,7 @@ fn registered(path: PathBuf, kind: WineRuntimeKind) -> WineConfig {
             name: "Registered".into(),
             kind,
             path,
+            prefix: None,
         }],
         ..WineConfig::default()
     }
@@ -85,11 +86,17 @@ fn proton_paths_follow_game_ids_and_explicit_overrides() {
     let mut explicit = first.clone();
     explicit.wine_prefix = Some("/game/own/pfx".into());
     config.wine.prefix = Some("/global/compatdata".into());
+    config.wine.runtimes[0].prefix = Some("/runtime/compatdata".into());
     assert_eq!(
         resolve_prefix(&explicit, &config).0,
         Path::new("/game/own/pfx")
     );
     explicit.wine_prefix = None;
+    assert_eq!(
+        resolve_prefix(&explicit, &config).0,
+        Path::new("/runtime/compatdata/pfx")
+    );
+    config.wine.runtimes[0].prefix = None;
     assert_eq!(
         resolve_prefix(&explicit, &config).0,
         Path::new("/global/compatdata/pfx")
@@ -98,6 +105,36 @@ fn proton_paths_follow_game_ids_and_explicit_overrides() {
     assert_eq!(
         resolve_prefix(&explicit, &config).0,
         Path::new("/global/compatdata")
+    );
+}
+
+#[test]
+fn wine_binding_overrides_the_global_prefix_but_not_a_game_override() {
+    let mut config = Config {
+        wine: registered("/wine".into(), WineRuntimeKind::Wine),
+        ..Config::default()
+    };
+    let mut game = game("/games/test", "/games/test/game.exe");
+    config.wine.prefix = Some("/default".into());
+    config.wine.runtimes[0].prefix = Some("/bound".into());
+    assert_eq!(
+        resolve_prefix(&game, &config),
+        ("/bound".into(), PrefixSource::Runtime)
+    );
+    assert_eq!(
+        SaveRoot::for_platform(&game, &config).0,
+        SaveRoot::WinePrefix("/bound".into())
+    );
+    game.wine_prefix = Some("/game".into());
+    assert_eq!(
+        resolve_prefix(&game, &config),
+        ("/game".into(), PrefixSource::Game)
+    );
+    game.wine_prefix = None;
+    game.wine_runtime = Some("system".into());
+    assert_eq!(
+        resolve_prefix(&game, &config),
+        ("/default".into(), PrefixSource::Global)
     );
 }
 

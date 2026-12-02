@@ -105,6 +105,13 @@ impl App {
                     draft.path = value;
                 }
             }
+            WineRuntimeEdit::Prefix(value) => {
+                if let Some(draft) = &mut form.draft {
+                    draft.prefix = (!value.is_empty()).then_some(value);
+                    // 关闭先前打开的选择器后，不要覆盖手填或清除的结果。
+                    form.editor_generation = form.editor_generation.wrapping_add(1);
+                }
+            }
             WineRuntimeEdit::Save => {
                 let Some(draft) = form.draft.as_ref() else {
                     return Task::none();

@@ -57,8 +57,8 @@ impl PackReport {
                 target.local.display()
             ));
         }
-        if self.locations.is_empty() {
-            return Err("没有可上传的存档位置".into());
+        if self.entries.is_empty() {
+            return Err("没有可上传的存档文件".into());
         }
         Ok(())
     }

@@ -17,6 +17,7 @@ use super::{
     CHECK_TIMEOUT, Daemon, ExitUpload, GameOutcome, Refusal, SETTLE_DELAY, SkipReason, sync,
 };
 
+mod empty;
 mod upload;
 use upload::UploadMode;
 
@@ -89,7 +90,7 @@ impl Daemon {
         Ok(json!({ "ok": true, "remote": remote }))
     }
 
-    /// Upload now: one game, or every game that has save locations.
+    /// Sync now: recover an empty local save or upload, for one game or all configured games.
     pub(in crate::daemon) async fn rpc_sync_now(
         &self,
         game_id: Option<&str>,
@@ -124,10 +125,19 @@ impl Daemon {
                     continue;
                 }
             };
-            let outcome = self
-                .upload_game(&runner, &settings, &id, &name, &targets, UploadMode::Manual)
-                .await;
-            self.sync.remember(&id, "上传", &outcome);
+            let (action, outcome) = match archive::probe_local(&targets) {
+                Ok(local) if local.empty => (
+                    "取回",
+                    self.sync_now_empty(&settings, &id, &name, &targets).await,
+                ),
+                Ok(_) => (
+                    "上传",
+                    self.upload_game(&runner, &settings, &id, &name, &targets, UploadMode::Manual)
+                        .await,
+                ),
+                Err(error) => ("同步", GameOutcome::failed(&id, &name, error)),
+            };
+            self.sync.remember(&id, action, &outcome);
             outcomes.push(outcome);
         }
 
@@ -228,7 +238,11 @@ impl Daemon {
     /// ⚠ 这是**客户端替用户说出来的一句话**，所以它只做这一件事：不拉、不传、不动存档、
     /// 不动基线。牌子的生命周期（什么时候被撤）写在 [`LaunchSync`] 头上。
     pub(in crate::daemon) fn rpc_sync_allow_upload(&self, game_id: &str) -> Value {
-        self.sync.launch_sync.allow_upload(game_id);
+        if !self.sync.launch_sync.allow_upload(game_id) {
+            return json!({
+                "ok": false, "settled": false, "error": "本局尚未确认云端存档，退出后不自动上传",
+            });
+        }
         tracing::info!("{game_id}: 用户在冲突弹窗里选了「保留本机」，本次允许退出后上传");
         json!({ "ok": true, "settled": true })
     }
@@ -370,6 +384,21 @@ impl Daemon {
                 return ExitUpload::Failed(error);
             }
         };
+        let local = match archive::probe_local(&targets) {
+            Ok(local) => local,
+            Err(error) => {
+                self.sync.remember_note(game_id, "上传", false, &error);
+                return ExitUpload::Failed(error);
+            }
+        };
+        if local.empty {
+            let detail = "本机没有存档文件，已跳过退出上传";
+            self.sync.remember_note(game_id, "上传", true, detail);
+            return ExitUpload::Skipped(Refusal {
+                reason: SkipReason::NoSaveFiles,
+                detail: detail.into(),
+            });
+        }
         let cloud_id = self.cloud_id_of(game_id).await.ok().flatten();
         let cloud =
             super::launch_cloud::CloudNow::from_index(view.index.as_ref(), cloud_id.as_deref());

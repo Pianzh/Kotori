@@ -199,8 +199,8 @@ export component SettingsPage inherits ScrollView {
             bottom: 24px;
             Group {
                 CardRow {
-                    title: "prefix 路径";
-                    description: "启动游戏时用的 wine prefix。留空会自动探测：游戏目录内的可携式 prefix → 常见位置 → ~/.wine。";
+                    title: "全局 prefix 路径";
+                    description: "单游戏和运行时均未指定 prefix 时使用。留空沿用自动默认：Wine 自动探测，Proton 使用游戏自己的 compatdata。";
                     HorizontalLayout {
                         spacing: 8px;
                         alignment: center;
@@ -210,7 +210,7 @@ export component SettingsPage inherits ScrollView {
                             edited(text) => { root.wine-prefix-changed(text); }
                             browse-enabled: root.browse-enabled;
                             browse-clicked => { root.browse-wine-prefix(); }
-                            placeholder: "留空即自动探测";
+                            placeholder: "留空使用默认";
                         }
                         AccentButton {
                             label: "保存";
@@ -252,7 +252,7 @@ export component SettingsPage inherits ScrollView {
                 VerticalLayout {
                     padding: 16px;
                     spacing: 3px;
-                    Text { text: "当前生效：" + root.wine.effective; font-size: 12px; color: Tokens.text-3; wrap: word-wrap; }
+                    Text { text: "全局 Wine 参考位置：" + root.wine.effective; font-size: 12px; color: Tokens.text-3; wrap: word-wrap; }
                     Text { text: "默认位置：" + root.wine.default-prefix; font-size: 11px; color: Tokens.text-3; wrap: word-wrap; }
                     Text { text: "WINEPREFIX 环境变量：" + root.wine.environment; font-size: 11px; color: Tokens.text-3; wrap: word-wrap; }
                     Text {

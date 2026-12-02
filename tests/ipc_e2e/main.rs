@@ -35,6 +35,7 @@ mod session;
 mod sync;
 mod sync_background;
 mod sync_cloud;
+mod sync_empty_restore;
 mod sync_exit_upload;
 mod sync_index;
 mod sync_launch;

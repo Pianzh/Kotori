@@ -173,9 +173,14 @@ fn check_launches(kind: &str) {
     }
     rpc_ok(
         &fixture,
+        "wine.runtime_set",
+        json!({"action":"save", "id":runtime, "name":kind, "kind":kind, "path":runtime_path, "prefix":root}),
+    );
+    rpc_ok(
+        &fixture,
         "game.update",
         json!({
-            "id":game, "wine_prefix":root, "launch_args":["arg with spaces"], "auto_watch":false,
+            "id":game, "launch_args":["arg with spaces"], "auto_watch":false,
         }),
     );
 

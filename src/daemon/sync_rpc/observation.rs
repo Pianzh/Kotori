@@ -1,4 +1,4 @@
-use super::{Daemon, launch_report::decision_code};
+use super::{Daemon, launch_cloud::CloudNow, launch_report::decision_code};
 use crate::sync::{
     archive, baseline,
     decision::{self, Decision, LocalState},
@@ -26,7 +26,7 @@ impl Daemon {
         let Ok(scope) = RootScope::from_targets(&targets) else {
             return;
         };
-        let mtime_ms = match archive::local_mtime_ms(&targets) {
+        let local = match archive::probe_local(&targets) {
             Ok(value) => value,
             Err(error) => {
                 tracing::warn!("{game_id}: 观测会话读不到本机存档状态: {error}");
@@ -35,9 +35,14 @@ impl Daemon {
         };
         let old = baseline::load(game_id);
         let cloud = self.cloud_now(game_id, &settings).await;
+        if local.empty && cloud != CloudNow::None {
+            // 游戏已在运行，不能执行原本应在启动前进行的恢复，也不给本局退出上传授权。
+            self.sync.launch_sync.block_empty_upload(game_id);
+            return;
+        }
         let verdict = decision::decide_scoped(
             &LocalState {
-                mtime_ms,
+                mtime_ms: local.mtime_ms,
                 digest: None,
             },
             scope.as_ref(),

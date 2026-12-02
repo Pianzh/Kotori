@@ -16,6 +16,8 @@ enum RuntimeChange {
         name: String,
         kind: WineRuntimeKind,
         path: PathBuf,
+        #[serde(default, deserialize_with = "protocol::double_option")]
+        prefix: Option<Option<String>>,
     },
     Delete {
         id: String,
@@ -30,6 +32,27 @@ fn runtime_view(wine: &WineConfig) -> Value {
         "runtimes": wine.runtimes,
         "default_runtime": wine.default_runtime.as_deref().unwrap_or(SYSTEM_WINE_RUNTIME),
     })
+}
+
+fn runtime_prefix(text: Option<String>) -> Result<Option<PathBuf>, String> {
+    let Some(text) = text.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(text);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err("运行时 prefix 须为完整目录路径，不能含有 ..".into());
+    }
+    match std::fs::metadata(&path) {
+        Ok(meta) if !meta.is_dir() => Err(format!("运行时 prefix 不是目录：{}", path.display())),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("无法读取运行时 prefix：{e}"))
+        }
+        _ => Ok(Some(path)),
+    }
 }
 
 impl Daemon {
@@ -58,6 +81,7 @@ impl Daemon {
                     name,
                     kind,
                     path,
+                    prefix,
                 } => {
                     let name = name.trim().to_string();
                     if name.is_empty() || name.chars().any(char::is_control) {
@@ -76,24 +100,26 @@ impl Daemon {
                     }
                     let path = std::path::absolute(&path)
                         .map_err(|error| format!("无法解析运行时路径：{error}"))?;
+                    let prefix = prefix.map(runtime_prefix).transpose()?;
                     if let Some(id) = id {
                         let runtime = wine
                             .runtimes
                             .iter_mut()
                             .find(|runtime| runtime.id == id && id != SYSTEM_WINE_RUNTIME)
                             .ok_or_else(|| format!("找不到可编辑的 Wine / Proton 运行时：{id}"))?;
-                        *runtime = WineRuntime {
-                            id,
-                            name,
-                            kind,
-                            path,
-                        };
+                        runtime.name = name;
+                        runtime.kind = kind;
+                        runtime.path = path;
+                        if let Some(prefix) = prefix {
+                            runtime.prefix = prefix;
+                        }
                     } else {
                         wine.runtimes.push(WineRuntime {
                             id: uuid::Uuid::new_v4().to_string(),
                             name,
                             kind,
                             path,
+                            prefix: prefix.flatten(),
                         });
                     }
                 }
@@ -155,7 +181,7 @@ mod tests {
             &daemon,
             "wine.runtime_set",
             json!({
-                "action": "save", "name": "Proton", "kind": "proton", "path": proton,
+                "action": "save", "name": "Proton", "kind": "proton", "path": proton, "prefix": dir.join("compatdata"),
             }),
         )
         .await;
@@ -189,6 +215,19 @@ mod tests {
         );
         let saved = crate::config::load_from(&path).unwrap();
         assert_eq!(saved.wine.default_runtime.as_deref(), Some(runtime_id));
+        assert_eq!(saved.wine.runtimes[0].prefix, Some(dir.join("compatdata")));
+        let cleared = request(&daemon, "wine.runtime_set", json!({
+            "action": "save", "id": runtime_id, "name":"Updated Proton", "kind":"proton", "path":proton, "prefix":null,
+        })).await;
+        assert!(
+            cleared["result"]["runtimes"][0]["prefix"].is_null(),
+            "{cleared}"
+        );
+        assert!(
+            crate::config::load_from(&path).unwrap().wine.runtimes[0]
+                .prefix
+                .is_none()
+        );
         assert_eq!(
             saved.games[game_id].wine_runtime.as_deref(),
             Some(runtime_id)

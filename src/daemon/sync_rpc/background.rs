@@ -352,6 +352,7 @@ fn check_directories(targets: &[SaveTarget]) -> Result<(), Problem> {
 enum Action {
     Matched,
     Pull,
+    RestoreEmpty,
     Upload,
 }
 

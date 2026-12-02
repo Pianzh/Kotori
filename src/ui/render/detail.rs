@@ -191,6 +191,7 @@ fn push_picked_path(ui: &mut Ui) {
         | PathTarget::NewExe
         | PathTarget::WinePrefix
         | PathTarget::WineRuntime(_)
+        | PathTarget::WineRuntimePrefix(_)
         | PathTarget::CustomLauncher(_)
         | PathTarget::RcloneBinary
         | PathTarget::KopiaBinary => {}

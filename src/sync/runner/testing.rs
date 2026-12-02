@@ -157,6 +157,7 @@ impl Drop for FakeRclone {
 
 pub(crate) fn target(dir: &std::path::Path, configured: &str, key: &str) -> SaveTarget {
     SaveTarget {
+        presence_root: None,
         root_rules: None,
         key: key.to_string(),
         configured: configured.to_string(),

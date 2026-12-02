@@ -72,15 +72,22 @@ pub(in crate::ui) struct WineRuntime {
     pub name: String,
     pub kind: WineRuntimeKind,
     pub path: String,
+    pub prefix: Option<String>,
 }
 
 impl WineRuntime {
     pub(in crate::ui) fn save_params(&self) -> serde_json::Map<String, Value> {
+        let prefix = self
+            .prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty());
         let mut params = crate::rpc::params([
             ("action", json!("save")),
             ("name", json!(self.name.trim())),
             ("kind", json!(self.kind.label().to_ascii_lowercase())),
             ("path", json!(self.path)),
+            ("prefix", json!(prefix)),
         ]);
         if !self.id.is_empty() {
             params.insert("id".into(), json!(self.id));
@@ -129,6 +136,7 @@ pub(crate) enum WineRuntimeEdit {
     Name(String),
     Kind(bool),
     Path(String),
+    Prefix(String),
     Save,
     Delete(String),
     Default(String),
@@ -144,6 +152,33 @@ pub(crate) enum GameLaunchEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_prefix_accepts_old_replies_and_saves_an_explicit_path_or_null() {
+        let catalog: WineRuntimeCatalog = serde_json::from_value(json!({
+            "runtimes": [
+                { "id": "old", "name": "Old Wine", "kind": "wine", "path": "/opt/wine" },
+                { "id": "unset", "name": "New Wine", "kind": "wine", "path": "/opt/wine", "prefix": null },
+                { "id": "configured", "name": "GE-Proton", "kind": "proton", "path": "/opt/proton", "prefix": "/compat/game/pfx" },
+            ],
+            "default_runtime": "system",
+        })).unwrap();
+        for id in ["old", "unset"] {
+            let runtime = catalog.runtime(id).unwrap();
+            assert_eq!(runtime.prefix, None);
+            assert_eq!(runtime.save_params().get("prefix"), Some(&Value::Null));
+        }
+
+        let mut runtime = catalog.runtime("configured").unwrap().clone();
+        assert_eq!(runtime.prefix.as_deref(), Some("/compat/game/pfx"));
+        assert_eq!(runtime.save_params()["prefix"], "/compat/game/pfx");
+        runtime.prefix = Some(" /compat/another game ".into());
+        assert_eq!(runtime.save_params()["prefix"], "/compat/another game");
+        runtime.prefix = Some("   ".into());
+        let clear = runtime.save_params();
+        assert_eq!(clear["id"], "configured");
+        assert_eq!(clear.get("prefix"), Some(&Value::Null));
+    }
 
     #[test]
     fn launch_fields_send_only_changes_and_clear_optional_values_with_null() {

@@ -309,7 +309,7 @@ fn assert_launch_index_refresh(fixture: &Fixture, before: usize, downloaded: Opt
 ///
 /// 与 `sync_exit_upload.rs` 里那条同一个做法：自动追踪认人的凭据是进程的 exe 完整路径
 /// （用户 2026-09-20），所以真跑起来的必须就是档案里那个 exe。
-fn spawn_watched(fixture: &Fixture, game_id: &str, exe: &Path) -> std::process::Child {
+pub(crate) fn spawn_watched(fixture: &Fixture, game_id: &str, exe: &Path) -> std::process::Child {
     std::fs::copy("/bin/sleep", exe).expect("copy /bin/sleep");
     let child = std::process::Command::new(exe)
         .arg("30")

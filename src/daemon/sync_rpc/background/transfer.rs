@@ -2,6 +2,7 @@ use super::*;
 use crate::daemon::sync_rpc::scope::{ScopePull, ScopedVersion};
 use crate::sync::cloud::PackIdentity;
 
+pub(in crate::daemon::sync_rpc) mod empty_restore;
 mod packages;
 use packages::{UploadStaging, VerifiedVersion, prepare_upload, read_version};
 
@@ -89,6 +90,37 @@ impl Daemon {
         self.background_idle(game).await?;
         let entry = cloud_entry(game, settings, index.as_ref())?;
         let (stamp, cloud_digest) = known_version(entry)?;
+        let targets = game.targets.clone();
+        let local = tokio::task::spawn_blocking(move || archive::probe_local(&targets))
+            .await
+            .map_err(|error| uncertain(format!("检查本机存档失败：{error}")))?
+            .map_err(uncertain)?;
+        if local.empty {
+            let version = self
+                .prepare_empty_restore(
+                    runner,
+                    settings,
+                    (&entry.cloud_key, &entry.identity.cloud_id),
+                    ScopedVersion {
+                        stamp,
+                        digest: cloud_digest,
+                        scope: entry.save_paths.as_ref(),
+                    },
+                    &game.targets,
+                )
+                .await?;
+            return Ok(Prepared {
+                action: Action::RestoreEmpty,
+                entry: entry.clone(),
+                local_digest: String::new(),
+                versions: Some(VerifiedVersions {
+                    latest: version,
+                    baseline: None,
+                }),
+                upload: None,
+                scope: None,
+            });
+        }
         let local_digest = local_digest(&game.targets).await?;
         let baseline = baseline::load(&game.id);
         let scope = RootScope::from_targets(&game.targets).map_err(uncertain)?;
@@ -176,6 +208,7 @@ impl Daemon {
                         .map_err(uncertain)?;
                     None
                 }
+                Action::RestoreEmpty => unreachable!("空存档恢复已提前准备"),
                 Action::Upload => {
                     if let Some(old) = &saved_baseline
                         && scope == entry.save_paths
@@ -212,6 +245,31 @@ impl Daemon {
         let entry = &prepared.entry;
         let (stamp, cloud_digest) = known_version(entry)?;
         match prepared.action {
+            Action::RestoreEmpty => {
+                let version = prepared.versions.expect("空存档恢复已校验云版本");
+                check_cloud_latest(runner, &entry.cloud_key, stamp).await?;
+                self.background_idle(game).await?;
+                self.apply_empty_restore(
+                    &game.id,
+                    &game.targets,
+                    None,
+                    ScopedVersion {
+                        stamp,
+                        digest: cloud_digest,
+                        scope: entry.save_paths.as_ref(),
+                    },
+                    version.latest,
+                )
+                .await
+                .map_err(failed)?;
+                self.sync.remember_note(
+                    &game.id,
+                    "后台同步",
+                    true,
+                    "本机没有存档文件，已取回云端存档",
+                );
+                Ok(())
+            }
             Action::Matched => {
                 self.background_idle(game).await?;
                 if let Some(versions) = prepared.versions {

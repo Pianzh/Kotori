@@ -3,6 +3,7 @@ export struct WineRuntimeRow {
     name: string,
     kind: string,
     path: string,
+    prefix: string,
     is-default: bool,
 }
 
@@ -17,6 +18,7 @@ export global WineRuntimesBoard {
     in property <bool> proton;
     in-out property <string> name;
     in-out property <string> path;
+    in-out property <string> prefix;
     in property <string> message;
     in property <bool> message-ok;
     callback reload();
@@ -26,6 +28,8 @@ export global WineRuntimesBoard {
     callback select-kind(bool);
     callback path-edited(string);
     callback browse();
+    callback prefix-edited(string);
+    callback browse-prefix();
     callback save();
     callback delete(string);
     callback choose-default(string);

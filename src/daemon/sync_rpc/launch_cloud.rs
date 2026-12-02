@@ -23,6 +23,7 @@ pub(super) enum CloudNow {
     None,
     /// 云端有：版本名 + 那一版的内容值（`None` = 索引自己也不知道，第 3 格 ⇒ 要问）。
     Known {
+        key: String,
         stamp: String,
         digest: Option<String>,
         scope: Option<RootScope>,
@@ -44,6 +45,7 @@ impl CloudNow {
         };
         match &entry.latest {
             Some(stamp) => Self::Known {
+                key: entry.cloud_key.clone(),
                 stamp: stamp.clone(),
                 digest: entry.latest_digest.clone(),
                 scope: entry.save_paths.clone(),

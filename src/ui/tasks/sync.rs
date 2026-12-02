@@ -327,7 +327,7 @@ pub(in crate::ui) async fn pair_game(
     Ok(())
 }
 
-/// Upload now, and turn the daemon's per-location report into one line.
+/// Sync now, and turn the daemon's per-location report into one line.
 pub(in crate::ui) async fn sync_now(
     socket: &Path,
     game_id: Option<String>,

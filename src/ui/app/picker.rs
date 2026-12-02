@@ -22,6 +22,18 @@ impl App {
                     )
                 }
             }
+            PathTarget::WineRuntimePrefix(_) => {
+                let draft = self.wine_runtime_form.draft.as_ref();
+                let title = if draft.is_some_and(|draft| draft.kind == WineRuntimeKind::Proton) {
+                    "选择 Proton compatdata 或 pfx 目录"
+                } else {
+                    "选择 Wine 前缀目录"
+                };
+                let start = draft
+                    .and_then(|draft| draft.prefix.as_deref())
+                    .and_then(existing_dir);
+                Request::folder(title, start)
+            }
             PathTarget::CustomLauncher(_) => {
                 let start = self.draft.as_ref().and_then(|draft| {
                     parent_dir(&draft.launch_setup.custom_launcher)
@@ -65,13 +77,17 @@ impl App {
                 // 用户亲手选的路径不许被随后回来的 `wine.status` 盖掉。
                 self.wine_prefix_dirty = true;
             }
-            PathTarget::WineRuntime(editor) => {
+            PathTarget::WineRuntime(editor) | PathTarget::WineRuntimePrefix(editor) => {
                 let form = &mut self.wine_runtime_form;
                 if self.tab == Tab::Settings
                     && editor == form.editor_generation
                     && let Some(draft) = &mut form.draft
                 {
-                    draft.path = text;
+                    if matches!(target, PathTarget::WineRuntimePrefix(_)) {
+                        draft.prefix = Some(text);
+                    } else {
+                        draft.path = text;
+                    }
                 }
             }
             PathTarget::CustomLauncher(view) => {

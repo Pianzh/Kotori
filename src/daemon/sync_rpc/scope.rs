@@ -8,6 +8,7 @@ use crate::sync::baseline::{self, Baseline};
 use crate::sync::{self, SaveTarget, root_scope::RootScope};
 use crate::sync::{decision::CloudState, runner::GameOutcome};
 
+#[derive(Clone, Copy)]
 pub(super) struct ScopedVersion<'a> {
     pub(super) stamp: &'a str,
     pub(super) digest: &'a str,

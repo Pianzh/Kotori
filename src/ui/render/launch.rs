@@ -14,6 +14,7 @@ pub(super) fn push(ui: &Ui) {
                 name: runtime.name.as_str().into(),
                 kind: runtime.kind.label().into(),
                 path: runtime.path.as_str().into(),
+                prefix: runtime.prefix.as_deref().unwrap_or_default().into(),
                 is_default: catalog.default_id() == runtime.id,
             })
         })
@@ -58,6 +59,13 @@ pub(super) fn push(ui: &Ui) {
         board.get_path(),
         editor.map_or("", |draft| draft.path.as_str()),
         |v| board.set_path(v),
+    );
+    push_str(
+        board.get_prefix(),
+        editor
+            .and_then(|draft| draft.prefix.as_deref())
+            .unwrap_or_default(),
+        |v| board.set_prefix(v),
     );
     let (message, ok) = form
         .message

@@ -63,6 +63,7 @@ pub enum PathTarget {
     /// 设置页:wine prefix。
     WinePrefix,
     WineRuntime(u64),
+    WineRuntimePrefix(u64),
     CustomLauncher(u64),
     /// 云同步页:两个引擎的可执行文件位置(「程序位置」那一组)。
     RcloneBinary,

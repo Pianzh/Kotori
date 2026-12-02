@@ -37,6 +37,8 @@ pub(in crate::daemon) enum SkipReason {
     PerGameOff,
     /// 这一款还没填存档位置。
     NoSavePaths,
+    /// 所有已登记位置都没有可上传的文件。
+    NoSaveFiles,
     /// 存档位置配了，但**这一刻解析不出来**（盘没插、挂载丢了）。
     LocationsUnresolved,
     /// 这局实际使用的 Windows 存档根和当前配置已不同。
@@ -62,6 +64,7 @@ impl SkipReason {
             Self::SyncOff => "sync_off",
             Self::PerGameOff => "per_game_off",
             Self::NoSavePaths => "no_save_paths",
+            Self::NoSaveFiles => "no_save_files",
             Self::LocationsUnresolved => "locations_unresolved",
             Self::SaveRootChanged => "save_root_changed",
             Self::UnknownGame => "unknown_game",

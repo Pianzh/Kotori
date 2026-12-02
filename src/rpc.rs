@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 // 与软件版本号独立。新增 GUI 依赖的 IPC 能力时递增；更高修订应兼容旧 GUI。
-pub(crate) const PROTOCOL_REVISION: u64 = 5;
+pub(crate) const PROTOCOL_REVISION: u64 = 6;
 
 /// 包含末尾换行的请求帧上限，两端使用同一约定；读取的环境快照不受请求大小限制。
 pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024;

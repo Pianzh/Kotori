@@ -26,6 +26,8 @@ pub struct SaveTarget {
     pub exclude: Vec<String>,
     /// Files that may be read from or restored into the game root.
     pub root_rules: Option<Vec<RootSaveRule>>,
+    /// Existing game directory / runtime root that can prove a nested save path is absent.
+    pub(crate) presence_root: Option<PathBuf>,
 }
 
 impl SaveTarget {
@@ -98,6 +100,16 @@ pub(crate) fn targets_with_root(
             local,
             exclude: save.exclude.clone(),
             root_rules: save.root_rules()?,
+            presence_root: match save.kind {
+                SavePathKind::Relative => Some(game_dir.clone()),
+                SavePathKind::Windows => Some(match root {
+                    crate::wine::SaveRoot::WinePrefix(prefix) => prefix.clone(),
+                    #[cfg(unix)]
+                    crate::wine::SaveRoot::ProtonPrefix(prefix) => prefix.clone(),
+                    crate::wine::SaveRoot::UserProfile(profile) => profile.clone(),
+                }),
+                _ => None,
+            },
         });
     }
 

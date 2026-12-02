@@ -33,6 +33,8 @@ use crate::sync::root_scope::RootScope;
 #[allow(unused_imports, dead_code)]
 mod digest;
 mod gather;
+mod local_state;
+pub(crate) use local_state::probe_local;
 mod materialize;
 mod pack;
 #[cfg(test)]

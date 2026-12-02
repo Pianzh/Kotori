@@ -18,6 +18,7 @@ fn launch_options() {
             name: "Local Proton".into(),
             kind: WineRuntimeKind::Proton,
             path: "/opt/proton".into(),
+            prefix: Some("/compat/game/pfx".into()),
         }],
         default_runtime: "proton-custom".into(),
     });
@@ -25,8 +26,24 @@ fn launch_options() {
     show_tab(ui, Tab::Settings);
     render(ui);
     assert_eq!(count(ui, "WineRuntimesSettings"), usize::from(!IS_WINDOWS));
-    let wine = ui.window.global::<WineRuntimesBoard>();
-    assert!(wine.get_rows().row_data(0).unwrap().is_default);
+    let row = ui
+        .window
+        .global::<WineRuntimesBoard>()
+        .get_rows()
+        .row_data(0)
+        .unwrap();
+    assert!(row.is_default);
+    assert_eq!(row.prefix.as_str(), "/compat/game/pfx");
+    if !IS_WINDOWS {
+        ui.app
+            .update(Message::WineRuntimeEdit(WineRuntimeEdit::Open(
+                "proton-custom".into(),
+            )));
+        render(ui);
+        let wine = ui.window.global::<WineRuntimesBoard>();
+        assert!(wine.get_editing());
+        assert_eq!(wine.get_prefix().as_str(), "/compat/game/pfx");
+    }
 
     show_tab(ui, Tab::Games);
     let game = ui_game();
@@ -82,4 +99,5 @@ fn launch_options() {
     ui.app.selected = None;
     ui.app.draft = None;
     ui.app.wine_runtime_form.catalog = None;
+    ui.app.wine_runtime_form.draft = None;
 }

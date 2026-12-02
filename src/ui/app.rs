@@ -523,9 +523,9 @@ impl App {
                 "选 wine 目录(prefix)",
                 existing_dir(&self.wine_prefix_input).or_else(|| self.machine_prefix()),
             ),
-            PathTarget::WineRuntime(_) | PathTarget::CustomLauncher(_) => {
-                self.launch_pick_request(target)
-            }
+            PathTarget::WineRuntime(_)
+            | PathTarget::WineRuntimePrefix(_)
+            | PathTarget::CustomLauncher(_) => self.launch_pick_request(target),
             // 聊天框问的是"程序在哪"，用户给的多半是**目录**（"kopia 进程所在目录"），
             // 所以对话框也按目录来 —— 想指具体某个文件的话，输入框里手打就行。
             PathTarget::RcloneBinary => Request::folder(

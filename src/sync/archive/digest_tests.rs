@@ -22,6 +22,7 @@ fn temp(tag: &str) -> PathBuf {
 /// 一个存档位置。`key` 就是"这台机器上这个位置叫什么"，**不进 digest**。
 fn target(key: &str, local: &Path) -> SaveTarget {
     SaveTarget {
+        presence_root: None,
         root_rules: None,
         key: key.to_string(),
         configured: key.to_string(),

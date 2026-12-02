@@ -161,6 +161,7 @@ async fn strict_kopia_versions_see_a_second_clients_uploads_and_report_read_fail
     std::fs::create_dir(&saves).unwrap();
     std::fs::write(saves.join("save.dat"), b"new save").unwrap();
     let targets = [SaveTarget {
+        presence_root: None,
         root_rules: None,
         key: "savedata".into(),
         configured: "saves".into(),
@@ -170,6 +171,7 @@ async fn strict_kopia_versions_see_a_second_clients_uploads_and_report_read_fail
     let stamp = "20260923T101500123Z-aabbccdd";
     let timeout = Duration::from_secs(60);
     let missing = SaveTarget {
+        presence_root: None,
         root_rules: None,
         key: "missing".into(),
         configured: "missing".into(),

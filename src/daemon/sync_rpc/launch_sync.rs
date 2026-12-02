@@ -22,11 +22,13 @@
 //! `launch_report.rs` 管"走完之后怎么报出去"（回包那几栏与人话文案）；
 //! `launch_cloud.rs` 管"云端那一侧现在是什么样"（读索引 → `CloudState`）。
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde_json::Value;
 
+use super::background::transfer::empty_restore::{RestoreSource, empty_save_outcome};
+use super::launch_cloud::CloudNow;
 use super::launch_report::{LaunchReport, conflict_code, decision_code};
 use super::scope::{ScopePull, ScopedConflicts, ScopedVersion};
 use super::{Daemon, PULL_TIMEOUT};
@@ -58,8 +60,14 @@ use crate::wine::SaveRoot;
 /// 这是闸门 b 的直接后果，也是"牌子必须由对账立起来"的代价（已提给用户裁决）。
 #[derive(Default)]
 pub(in crate::daemon) struct LaunchSync {
-    settled: Mutex<HashSet<String>>,
+    state: Mutex<HashMap<String, LaunchState>>,
     pub(super) scoped_conflicts: ScopedConflicts,
+}
+
+#[derive(PartialEq, Eq)]
+enum LaunchState {
+    Settled,
+    EmptyUnsettled,
 }
 
 impl LaunchSync {
@@ -69,25 +77,30 @@ impl LaunchSync {
 
     /// 立牌子：这一局启动前跟云端对上过账了。
     pub(super) fn settle(&self, game_id: &str) {
-        if let Ok(mut settled) = self.settled.lock() {
-            settled.insert(game_id.to_string());
+        if let Ok(mut state) = self.state.lock() {
+            state.insert(game_id.to_string(), LaunchState::Settled);
+        }
+    }
+
+    pub(super) fn block_empty_upload(&self, game_id: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.insert(game_id.to_string(), LaunchState::EmptyUnsettled);
         }
     }
 
     /// 撤牌子：这一局重新开始对账（每次启动前的第一件事）。
     pub(super) fn forget(&self, game_id: &str) {
-        if let Ok(mut settled) = self.settled.lock() {
-            settled.remove(game_id);
+        if let Ok(mut state) = self.state.lock() {
+            state.remove(game_id);
         }
         self.scoped_conflicts.forget(game_id);
     }
 
     /// 退出上传的那道闸门问的就是它。锁坏了就按"没对上账"算（保守方向：不传）。
     pub(super) fn is_settled(&self, game_id: &str) -> bool {
-        self.settled
+        self.state
             .lock()
-            .map(|settled| settled.contains(game_id))
-            .unwrap_or(false)
+            .is_ok_and(|state| state.get(game_id) == Some(&LaunchState::Settled))
     }
 
     /// 「保留本机」那条后果（§6.8 B ②）：**什么都不拉**，只把牌子立起来。
@@ -95,16 +108,23 @@ impl LaunchSync {
     /// 用户 2026-10-04 定的原话是"只把'本次允许上传'的牌子立起来 ⇒ 退出时上传"。
     /// 所以它与 [`Self::settle`] 是同一件事的两种说法 —— 这一层刻意留一个名字，
     /// 好让"谁把它立起来的"在调用点上看得出来（判定那条路立牌子 vs 用户在冲突弹窗里选的）。
-    pub(in crate::daemon) fn allow_upload(&self, game_id: &str) {
+    pub(in crate::daemon) fn allow_upload(&self, game_id: &str) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.get(game_id) == Some(&LaunchState::EmptyUnsettled) {
+            return false;
+        }
         self.scoped_conflicts.keep_local(game_id);
-        self.settle(game_id);
+        state.insert(game_id.to_string(), LaunchState::Settled);
+        true
     }
 }
 
 impl Daemon {
     pub(in crate::daemon) fn clear_launch_sync_for_target_change(&self) {
-        if let Ok(mut settled) = self.sync.launch_sync.settled.lock() {
-            settled.clear();
+        if let Ok(mut state) = self.sync.launch_sync.state.lock() {
+            state.clear();
         }
         self.sync.launch_sync.scoped_conflicts.clear();
     }
@@ -144,7 +164,7 @@ impl Daemon {
         };
 
         let report = self
-            .reconcile_before_launch(game_id, &settings, &name, &targets)
+            .reconcile_before_launch(game_id, &settings, &name, &targets, save_root)
             .await;
         // 每一次启动都留一行：这是"这一局到底同步了什么"的入口（排查时按游戏名搜日志），
         // 也是"为什么没同步"那句答案。它和回包里那几栏说的是同一句话。
@@ -174,9 +194,10 @@ impl Daemon {
         settings: &SyncConfig,
         name: &str,
         targets: &[SaveTarget],
+        save_root: Option<&SaveRoot>,
     ) -> LaunchReport {
-        // 本机这一版：**只 `stat`**（`local_mtime_ms` 一个字节的内容都不读）。
-        let mtime_ms = match archive::local_mtime_ms(targets) {
+        // 本机这一版只枚举文件并量修改时间，不读取内容。
+        let local = match archive::probe_local(targets) {
             Ok(value) => value,
             // 连"本机现在长什么样"都读不到 ⇒ 这一局什么都不做，也**不立牌子**
             // （与判定表第 1 格同一条道理：不知道就别动）。
@@ -188,9 +209,42 @@ impl Daemon {
             }
         };
 
-        // 严格索引 + 基线 + 本机 mtime ⇒ 判定。
-        let baseline = baseline::load(game_id);
         let cloud = self.cloud_now(game_id, settings).await;
+        if local.empty && cloud == CloudNow::Unknown {
+            self.sync.launch_sync.block_empty_upload(game_id);
+            return LaunchReport::unsettled("no_sync", decision::NO_INDEX_REASON);
+        }
+        if local.empty && matches!(cloud, CloudNow::Known { .. }) {
+            let result = tokio::time::timeout(
+                PULL_TIMEOUT,
+                self.restore_empty_from_cloud(
+                    game_id,
+                    settings,
+                    targets,
+                    RestoreSource::Launch(save_root),
+                    &cloud,
+                ),
+            )
+            .await;
+            let detail = "本机没有存档文件，已取回云端存档";
+            let outcome = match result {
+                Ok(Ok(installed)) => {
+                    empty_save_outcome(game_id, name, &installed, "pulled", detail)
+                }
+                Ok(Err(error)) => GameOutcome::failed(game_id, name, error),
+                Err(_) => GameOutcome::failed(game_id, name, "恢复云端存档超时，本次不自动上传"),
+            };
+            self.sync.remember(game_id, "取回", &outcome);
+            let detail = outcome.error.clone().unwrap_or_else(|| detail.to_owned());
+            let settled = outcome.ok;
+            if !settled {
+                self.sync.launch_sync.block_empty_upload(game_id);
+            }
+            return LaunchReport::pulled(outcome, settled, detail);
+        }
+        // 非空存档继续正常对账；云端无版本时可以在游戏产生存档后上传首版。
+        let mtime_ms = local.mtime_ms;
+        let baseline = baseline::load(game_id);
         let scope = match RootScope::from_targets(targets) {
             Ok(scope) => scope,
             Err(error) => return LaunchReport::unsettled("no_sync", error),

@@ -25,6 +25,7 @@ fn file(path: &str) -> RootSaveRule {
 
 fn target(root: &Path, rules: Option<Vec<RootSaveRule>>) -> SaveTarget {
     SaveTarget {
+        presence_root: None,
         key: "rel-save".into(),
         configured: ".".into(),
         local: root.to_owned(),

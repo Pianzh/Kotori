@@ -19,7 +19,7 @@ pub struct LocationOutcome {
 }
 
 impl LocationOutcome {
-    pub(super) fn new(
+    pub(crate) fn new(
         target: &crate::sync::SaveTarget,
         action: &'static str,
         detail: impl Into<String>,
@@ -79,7 +79,7 @@ impl GameOutcome {
         }
     }
 
-    pub(super) fn from_locations(
+    pub(crate) fn from_locations(
         game_id: &str,
         name: &str,
         locations: Vec<LocationOutcome>,

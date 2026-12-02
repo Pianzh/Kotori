@@ -32,6 +32,8 @@ pub enum PrefixSource {
     Game,
     /// `[wine] prefix` in the config.
     Global,
+    #[cfg(unix)]
+    Runtime,
     /// An independent Proton compatdata directory's `pfx`.
     #[cfg(unix)]
     Proton,
@@ -50,6 +52,8 @@ impl PrefixSource {
         match self {
             Self::Game => "游戏自身的 wine prefix".to_string(),
             Self::Global => "全局配置的 wine prefix".to_string(),
+            #[cfg(unix)]
+            Self::Runtime => "所选 Wine 运行时的 prefix".to_string(),
             #[cfg(unix)]
             Self::Proton => "Proton compatdata 的 pfx".to_string(),
             Self::Environment => "环境变量 WINEPREFIX".to_string(),
@@ -70,10 +74,6 @@ const KNOWN_PREFIX_DIRS: [&str; 4] = [
 
 /// Resolve the prefix to use for a game, plus where that choice came from.
 pub fn resolve_prefix(game: &GameConfig, config: &Config) -> (PathBuf, PrefixSource) {
-    #[cfg(unix)]
-    if let Some(prefix) = runtime::resolve_prefix_for_game(game, config) {
-        return (prefix, PrefixSource::Proton);
-    }
     resolve_prefix_with(
         game,
         config,
@@ -181,6 +181,10 @@ pub fn resolve_prefix_with(
     config: &Config,
     wineprefix_env: Option<PathBuf>,
 ) -> (PathBuf, PrefixSource) {
+    #[cfg(unix)]
+    if let Some(resolved) = runtime::resolve_prefix_for_game(game, config) {
+        return resolved;
+    }
     if let Some(prefix) = &game.wine_prefix
         && !prefix.as_os_str().is_empty()
     {
