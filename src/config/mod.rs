@@ -30,7 +30,7 @@ pub use profile::{FALLBACK_OUTPUT_HEIGHT, FALLBACK_OUTPUT_WIDTH, ScaleAlgorithm,
 // Windows 上没有那条路,导出它只会换来一个 unused 警告。
 #[cfg(unix)]
 pub use profile::MAX_SHARPNESS;
-pub use sync::{SyncConfig, SyncEngine};
+pub use sync::{CredentialStorage, DEFAULT_SYNC_BUCKET, SyncConfig, SyncEngine};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -39,8 +39,10 @@ pub struct Config {
     /// Machine-wide wine settings; a game can override the prefix.
     #[serde(default)]
     pub wine: WineConfig,
-    /// Cloud save sync (Phase 2).
     #[serde(default)]
+    pub launch: LaunchConfig,
+    /// Cloud save sync (Phase 2).
+    #[serde(default = "SyncConfig::legacy_default")]
     pub sync: SyncConfig,
     #[serde(default)]
     pub games: HashMap<String, GameConfig>,
@@ -73,6 +75,13 @@ pub struct WineConfig {
     /// "auto-detect" (see [`crate::wine::resolve_prefix`]).
     #[serde(default)]
     pub prefix: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LaunchConfig {
+    /// Linux gamescope executable or its directory. None lets Kotori locate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gamescope_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

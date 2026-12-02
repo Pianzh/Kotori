@@ -3,10 +3,27 @@
 //! **配置放在哪儿**(设置页那只"切到便携 / 切到默认"的按钮)。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
 use super::*;
+
+pub(super) struct UiRevisions {
+    instance: uuid::Uuid,
+    pub(super) config: AtomicU64,
+    pub(super) index: AtomicU64,
+}
+
+impl Default for UiRevisions {
+    fn default() -> Self {
+        Self {
+            instance: uuid::Uuid::new_v4(),
+            config: AtomicU64::new(0),
+            index: AtomicU64::new(0),
+        }
+    }
+}
 
 /// 这台机器上"配置能从哪儿来"的两个地点。
 ///
@@ -53,17 +70,36 @@ impl ConfigSources {
 }
 
 impl Daemon {
+    pub(super) async fn is_portable_source(&self) -> bool {
+        !crate::config::config_path_is_pinned()
+            && self.config_sources.portable.as_ref() == Some(&*self.config_path.read().await)
+    }
+
     pub(super) async fn rpc_status(&self) -> Result<Value, String> {
-        let (games, background_auto_sync) = {
+        let (games, background_auto_sync, config_revision, wine_prefix, gamescope_path) = {
             let config = self.config.read().await;
-            (config.games.len(), config.sync.background_auto_sync)
+            (
+                config.games.len(),
+                config.sync.background_auto_sync,
+                self.ui_revisions.config.load(Ordering::Relaxed),
+                config.wine.prefix.clone(),
+                config.launch.gamescope_path.clone(),
+            )
         };
         let sessions = self.engine.list_sessions().await;
         Ok(json!({
             "running": true,
             "protocol_revision": crate::rpc::PROTOCOL_REVISION,
+            "ui_revisions": {
+                "instance": self.ui_revisions.instance.to_string(),
+                "config": config_revision,
+                "sync": self.sync.ui_revision.load(Ordering::Relaxed),
+                "index": self.ui_revisions.index.load(Ordering::Relaxed),
+            },
             "sync_busy": self.background_sync.is_busy(),
             "games": games,
+            "wine_prefix": wine_prefix,
+            "gamescope_path": gamescope_path,
             "background_auto_sync": background_auto_sync,
             "background_sync": self.background_sync.status(),
             // 实际生效的那份配置(二进制同目录优先,见 `config::config_path`),
@@ -105,16 +141,22 @@ impl Daemon {
         // 凭据先搬,再切配置。顺序是有理由的:搬凭据更容易失败(磁盘、权限),
         // 而它失败时**配置还没动** —— 宁可什么都不切,也不要留下"配置去了便携
         // 目录、凭据还在老地方"这种半截状态,那正是 BUG-27 的样子。
-        self.sync
-            .relocate_credentials(&target, portable)
+        let credentials = self
+            .sync
+            .prepare_credential_relocation(&target, portable)
             .map_err(|e| format!("切换配置来源失败: {e}"))?;
 
-        let config = self.config.read().await.clone();
+        let mut config = self.config.write().await;
+        let mut candidate = config.clone();
+        candidate.sync.credential_storage = self.sync.keyring().storage();
         // 离开便携地点时,那份旧文件必须让路(改名,不删)。
         let disable_current = !portable;
-        let moved = crate::config::relocate_config(&current, &target, &config, disable_current)
+        let moved = crate::config::relocate_config(&current, &target, &candidate, disable_current)
             .map_err(|e| format!("切换配置来源失败: {e}"))?;
+        self.sync.commit_credential_relocation(credentials);
+        *config = candidate;
         *self.config_path.write().await = target.clone();
+        self.ui_revisions.config.fetch_add(1, Ordering::Relaxed);
 
         tracing::info!(
             "配置来源已切换: {} → {}{}",
@@ -140,9 +182,43 @@ impl Daemon {
     /// 密钥环问一次),不适合跟 `daemon.status` 一起每 3 秒轮询。
     pub(super) async fn rpc_env_report(&self) -> Result<Value, String> {
         // 拿一份快照就够了：探测要跑好几秒，别一直占着配置的读锁。
-        let settings = self.config.read().await.sync.clone();
-        let report = crate::platform::report(&settings).await;
+        let (settings, gamescope_path) = {
+            let config = self.config.read().await;
+            (config.sync.clone(), config.launch.gamescope_path.clone())
+        };
+        let report = crate::platform::report(&settings, gamescope_path.as_deref()).await;
         serde_json::to_value(&report).map_err(|e| e.to_string())
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn rpc_gamescope_status(&self) -> Result<Value, String> {
+        let config = self.config.read().await;
+        Ok(json!({ "path": config.launch.gamescope_path }))
+    }
+
+    /// Set an explicit gamescope location, or clear it to resume auto-discovery.
+    #[cfg(unix)]
+    pub(super) async fn rpc_set_gamescope_path(&self, value: &Value) -> Result<Value, String> {
+        let path = match value {
+            Value::Null => None,
+            Value::String(text) if text.trim().is_empty() => None,
+            Value::String(text) => {
+                let path = PathBuf::from(text.trim());
+                if !path.is_absolute() {
+                    return Err("请填写 gamescope 可执行文件或所在目录的绝对路径".into());
+                }
+                if crate::util::gamescope::locate_custom(&path).is_none() {
+                    return Err(format!("此处找不到可执行的 gamescope：{}", path.display()));
+                }
+                Some(path)
+            }
+            _ => return Err("path 必须是路径字符串或 null".into()),
+        };
+        self.mutate_config(|config| {
+            config.launch.gamescope_path = path;
+            Ok(json!({ "path": config.launch.gamescope_path }))
+        })
+        .await
     }
 
     /// 「从正在运行的进程里挑」:能挑的进程一览。
@@ -236,6 +312,11 @@ impl Daemon {
         // 用户只能手改文件或杀进程。所以这里当场拒绝,而不是让它静默失联。
         {
             let current = self.config.read().await;
+            if current.sync.credential_storage != new_config.sync.credential_storage {
+                return Err(
+                    "凭据存放方式不能通过重读配置切换，请恢复该字段后在云同步设置里迁移凭据".into(),
+                );
+            }
             let old = crate::config::resolve_socket(&current);
             let new = crate::config::resolve_socket(&new_config);
             if old != new {
@@ -246,10 +327,12 @@ impl Daemon {
                 ));
             }
         }
-        *self.config.write().await = new_config;
+        let mut config = self.config.write().await;
+        *config = new_config;
+        self.ui_revisions.config.fetch_add(1, Ordering::Relaxed);
         // CLI 要报"重读进来多少款"：从前这里只回 `success`，`kotori reload` 于是
         // 永远印 0 款（BUG-11），用户会以为手改的配置没生效。
-        let games = self.config.read().await.games.len();
+        let games = config.games.len();
         tracing::info!("configuration reloaded");
         Ok(json!({ "success": true, "games": games }))
     }

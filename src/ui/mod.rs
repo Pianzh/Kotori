@@ -38,6 +38,7 @@ mod daemon_startup;
 mod debug;
 mod driver;
 mod font;
+mod log_viewer;
 mod message;
 mod model;
 mod parse;

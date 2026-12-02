@@ -4,6 +4,8 @@
 
 use super::super::*;
 
+mod gamescope;
+
 /// 这一族消息归 [`App::update_settings`] 接。
 ///
 /// 分派表里那一长串变体清单搬到这里，是因为**它和 handler 是一家**：新增一条设置类的
@@ -22,6 +24,10 @@ pub(super) fn is_settings_message(message: &Message) -> bool {
             | Message::SaveWinePrefix
             | Message::ClearWinePrefix
             | Message::WinePrefixSaved(..)
+            | Message::GamescopePathChanged(..)
+            | Message::SetGamescopePath(..)
+            | Message::GamescopePathLoaded(..)
+            | Message::GamescopePathSaved(..)
             | Message::GameDirChanged(..)
             | Message::GameDirDiskChanged(..)
             | Message::GameDirRelativeChanged(..)
@@ -55,19 +61,25 @@ impl App {
             Tab::Settings | Tab::Sync => {
                 let wine =
                     self.activity("探测 wine", load_wine_status(), Message::WineStatusLoaded);
-                let detail = if self.tab == Tab::Settings {
-                    self.activity(
-                        "检查运行环境",
-                        load_environment(),
-                        Message::EnvironmentLoaded,
-                    )
+                if self.tab == Tab::Settings {
+                    Task::batch([wine, self.load_gamescope_path(), self.reload_environment()])
                 } else {
-                    self.reload_sync()
-                };
-                Task::batch([wine, detail])
+                    Task::batch([wine, self.reload_sync()])
+                }
             }
             _ => Task::none(),
         }
+    }
+
+    fn reload_environment(&mut self) -> Task<Message> {
+        self.environment_generation += 1;
+        let generation = self.environment_generation;
+        let socket = self.daemon_socket.clone();
+        self.activity(
+            "检查运行环境",
+            async move { load_environment(&socket).await },
+            move |result| Message::EnvironmentLoaded(generation, result),
+        )
     }
 
     /// 会话轮询的那一拍:问一次状态,并挂上下一拍。
@@ -151,7 +163,7 @@ impl App {
                     Ok(status) => {
                         // Do not clobber an edit that is still in progress: this
                         // reply can arrive a second after the user started typing.
-                        if !self.wine_prefix_dirty {
+                        if !self.wine_prefix_dirty && !self.refresh.wine_saving {
                             self.wine_prefix_input = status.configured.clone().unwrap_or_default();
                         }
                         self.wine_status = Some(status);
@@ -166,6 +178,13 @@ impl App {
                 Task::none()
             }
             Message::SaveWinePrefix => {
+                if self.refresh.wine_saving {
+                    return Task::none();
+                }
+                self.refresh.wine_saving = true;
+                self.refresh
+                    .wine_saving_input
+                    .clone_from(&self.wine_prefix_input);
                 let prefix = self.wine_prefix_input.trim().to_string();
                 self.wine_msg = None;
                 let socket = self.daemon_socket.clone();
@@ -176,6 +195,13 @@ impl App {
                 )
             }
             Message::ClearWinePrefix => {
+                if self.refresh.wine_saving {
+                    return Task::none();
+                }
+                self.refresh.wine_saving = true;
+                self.refresh
+                    .wine_saving_input
+                    .clone_from(&self.wine_prefix_input);
                 self.wine_msg = None;
                 let socket = self.daemon_socket.clone();
                 self.activity(
@@ -185,11 +211,13 @@ impl App {
                 )
             }
             Message::WinePrefixSaved(result) => {
+                self.refresh.wine_saving = false;
+                self.refresh.wine_saved_at = Some(std::time::Instant::now());
                 self.wine_msg = Some(match &result {
                     Ok(()) => "已保存".to_string(),
                     Err(e) => format!("保存失败: {e}"),
                 });
-                if result.is_ok() {
+                if result.is_ok() && self.wine_prefix_input == self.refresh.wine_saving_input {
                     // The daemon holds it now, so a reload may refill the field.
                     self.wine_prefix_dirty = false;
                 }
@@ -206,6 +234,10 @@ impl App {
                     ),
                 ])
             }
+            m @ (Message::GamescopePathChanged(..)
+            | Message::SetGamescopePath(..)
+            | Message::GamescopePathLoaded(..)
+            | Message::GamescopePathSaved(..)) => self.update_gamescope_path(m),
             Message::DirectLaunchToggled(value) => {
                 if let Some(draft) = &mut self.draft {
                     draft.direct_launch = value;
@@ -347,6 +379,9 @@ impl App {
                 {
                     return Task::none();
                 }
+                if !self.accept_status(status.requested_at) {
+                    return Task::none();
+                }
                 if self.daemon_startup == daemon_startup::StartupState::Ready
                     && status.protocol_revision.unwrap_or_default() < crate::rpc::PROTOCOL_REVISION
                 {
@@ -361,6 +396,25 @@ impl App {
                 );
                 // 配置落点跟着同一次回包刷新 —— 别处切过(CLI、另一台界面)这边也跟上。
                 self.config_source = status.config;
+                if !self.refresh.wine_saving
+                    && status.requested_at > self.refresh.wine_saved_at
+                    && let Some(prefix) = status.wine_prefix
+                {
+                    if !self.wine_prefix_dirty {
+                        self.wine_prefix_input = prefix.clone().unwrap_or_default();
+                    }
+                    if let Some(wine) = &mut self.wine_status {
+                        wine.configured = prefix;
+                    }
+                }
+                if cfg!(unix)
+                    && !self.gamescope.busy
+                    && !self.gamescope.dirty
+                    && status.requested_at > self.refresh.gamescope_saved_at
+                    && let Some(path) = status.gamescope_path
+                {
+                    self.gamescope.input = path.unwrap_or_default();
+                }
                 self.daemon_connected = Some(true);
                 // 会话轮询有回应就说明它活着 —— 哪怕是别处重新起的。这时"已停止"
                 // 那块牌子必须摘掉,不然侧栏说"已连接"、设置页说过"已停止"。
@@ -379,15 +433,10 @@ impl App {
                     return Task::none();
                 }
                 let start = self.start_background_sync_once();
-                if background_finished && let Some(id) = self.selected.clone() {
-                    self.sync_banner = SyncBanner::default();
-                    return Task::batch([
-                        start,
-                        self.load_detail_sync(id.clone()),
-                        self.banner_requested(&id),
-                    ]);
-                }
-                start
+                Task::batch([
+                    start,
+                    self.refresh_from_status(status.ui_revisions, background_finished),
+                ])
             }
             Message::StatusLoaded(Err(e)) => {
                 // Do not fight the reconnect loop for the error banner; just
@@ -432,19 +481,17 @@ impl App {
                 }
                 Task::none()
             }
-            Message::EnvironmentReload => self.activity(
-                "检查运行环境",
-                async { load_environment().await },
-                Message::EnvironmentLoaded,
-            ),
-            Message::EnvironmentLoaded(Ok(environment)) => {
-                self.environment = Some(environment);
-                Task::none()
+            Message::EnvironmentReload => {
+                Task::batch([self.load_gamescope_path(), self.reload_environment()])
             }
-            Message::EnvironmentLoaded(Err(e)) => {
-                // 和别处同一条规矩:「问不到」不等于「一切正常」,也不等于「有毛病」——
-                // 保留上一次的结果,只记日志。
-                tracing::debug!("environment report failed: {e}");
+            Message::EnvironmentLoaded(generation, result) => {
+                if generation == self.environment_generation {
+                    match result {
+                        Ok(environment) => self.environment = Some(environment),
+                        // 问不到就保留上一份报告。
+                        Err(error) => tracing::debug!("environment report failed: {error}"),
+                    }
+                }
                 Task::none()
             }
             // 委派是按变体名精确列的：漏一个就会走到这里，测试会立刻炸。

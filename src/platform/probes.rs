@@ -6,7 +6,7 @@
 //! 三种结局必须分清（[`Ran`]）：**超时说明装着**，只是没在预算内回答；只有真的
 //! 起不来才是"没装"。把两者混为一谈会让用户去装一个本来就有的东西。
 
-use std::process::Stdio;
+use std::{ffi::OsStr, process::Stdio};
 
 #[cfg(unix)]
 use super::MIN_GAMESCOPE;
@@ -16,11 +16,20 @@ use crate::util::exec::Quiet;
 
 // Linux 专有:这是"Kotori 自己把游戏拉起来再缩放"那条路上的东西,Windows 版不走那条路。
 #[cfg(unix)]
-pub(super) async fn gamescope(distro: &Distro) -> Check {
-    const IMPACT: &str = "没有它就启动不了游戏:Kotori 是用 gamescope 把 wine 拉起来的,\
-                          缩放增强(FSR / 整数缩放 / 锐度)也全靠它";
+pub(super) async fn gamescope(distro: &Distro, configured: Option<&std::path::Path>) -> Check {
+    const IMPACT: &str = "用 gamescope 的游戏无法启动；直接启动和自动追踪仍可使用";
     let install = distro.install(Package::same("gamescope"));
-    match run("gamescope", &["--version"]).await {
+    let resolution = crate::util::gamescope::resolve(configured);
+    let custom_warning = resolution.custom_warning();
+    let Some(binary) = resolution.binary else {
+        let mut check = Check::missing("gamescope", "gamescope", IMPACT, install);
+        if let Some(warning) = custom_warning {
+            check.detail = format!("{warning}；自动查找也未找到");
+        }
+        return check;
+    };
+    let path = binary.display();
+    let mut check = match run(&binary, &["--version"]).await {
         Ran::Out(text) => {
             let detail = first_line(&text, "已安装");
             match gamescope_version(&detail) {
@@ -30,13 +39,18 @@ pub(super) async fn gamescope(distro: &Distro) -> Check {
                     Level::Required,
                     // 把原始那行也留着:用户要拿它去搜/去问。
                     format!(
-                        "{detail} —— 比 kotori 要求的 {}.{} 旧",
+                        "{detail}（{path}）—— 比 kotori 要求的 {}.{} 旧",
                         MIN_GAMESCOPE.0, MIN_GAMESCOPE.1
                     ),
                     "旧版没有 `-S`/`-F`/`--sharpness` 这套参数,缩放不会按你设的那样生效;升级它",
                     install,
                 ),
-                _ => Check::ready("gamescope", "gamescope", detail, "启动游戏与缩放增强"),
+                _ => Check::ready(
+                    "gamescope",
+                    "gamescope",
+                    format!("{detail}（{path}）"),
+                    "启动游戏与缩放增强",
+                ),
             }
         }
         // 装着、但问不出话:别下"没装"的结论,也别假装它好。
@@ -44,12 +58,23 @@ pub(super) async fn gamescope(distro: &Distro) -> Check {
             "gamescope",
             "gamescope",
             Level::Required,
-            "装了,但 `gamescope --version` 没有在 5 秒内回答".to_string(),
+            format!("{path} 的 `--version` 没有在 5 秒内回答"),
             "启动游戏时可能会卡住,值得先手动跑一次看看",
             String::new(),
         ),
-        Ran::Failed => Check::missing("gamescope", "gamescope", IMPACT, install),
+        Ran::Failed => Check::degraded(
+            "gamescope",
+            "gamescope",
+            Level::Required,
+            format!("找到 {path}，但无法运行 `--version`"),
+            IMPACT,
+            String::new(),
+        ),
+    };
+    if let Some(warning) = custom_warning {
+        check.detail = format!("{warning}；已回退到自动查找：{}", check.detail);
     }
+    check
 }
 
 #[cfg(unix)]
@@ -241,7 +266,7 @@ pub(super) fn keyring(distro: &Distro) -> Check {
             level: Level::Optional,
             state: State::Ready,
             detail: "可用:凭据可以交给桌面的密钥环保管".to_string(),
-            impact: "零输入地保管 B2 凭据".to_string(),
+            impact: "在云同步设置中可选择系统密钥环".to_string(),
             install: String::new(),
         },
         Err(error) => Check {
@@ -250,8 +275,7 @@ pub(super) fn keyring(distro: &Distro) -> Check {
             level: Level::Optional,
             state: State::Degraded,
             detail: error.to_string(),
-            impact: "凭据改用权限 0600 的明文文件,或者你自己设的主密码文件 —— 两者都是正常状态"
-                .to_string(),
+            impact: "使用系统密钥环的凭据在此会话不可用；明文文件和主密码文件不受影响".to_string(),
             install,
         },
     }
@@ -264,7 +288,7 @@ pub(super) enum Ran {
     Failed,
 }
 
-pub(super) async fn run(binary: &str, args: &[&str]) -> Ran {
+pub(super) async fn run(binary: impl AsRef<OsStr>, args: &[&str]) -> Ran {
     let mut command = tokio::process::Command::new(binary);
     command
         .args(args)

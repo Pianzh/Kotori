@@ -329,7 +329,7 @@ where
     boot().await?;
     let (connection, info) = probe(socket).await?.ok_or("后台服务启动后无法连通")?;
     if !compatible(&info)? {
-        return Err(format!("重连后服务协议仍不兼容。{ROOT_UNSUPPORTED}"));
+        return Err("重连后服务协议仍不兼容，请使用与界面相同版本的后台服务".into());
     }
     load_library(connection).await
 }

@@ -33,7 +33,7 @@ pub enum ConflictAction {
 }
 
 /// Which sync input a keystroke went to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SyncField {
     Endpoint,
     Bucket,
@@ -71,6 +71,9 @@ pub enum PathTarget {
 pub enum Message {
     TabChanged(Tab),
     Refresh,
+    RefreshStatusLoaded(Result<DaemonStatus, String>),
+    LibraryRead(u64, Result<Vec<UiGame>, String>),
+    VisibleRead(Box<super::update::refresh::VisibleRead>),
     DaemonReconnect,
     DaemonStartupFinished(Result<daemon_startup::StartupOutcome, String>),
     GamesLoaded(Result<Vec<UiGame>, String>),
@@ -219,6 +222,10 @@ pub enum Message {
     SaveWinePrefix,
     ClearWinePrefix,
     WinePrefixSaved(Result<(), String>),
+    GamescopePathChanged(String),
+    SetGamescopePath(bool),
+    GamescopePathLoaded(Result<Option<String>, String>),
+    GamescopePathSaved(String, Result<Option<String>, String>),
     WineStatusLoaded(Result<WineStatus, String>),
 
     // ── 「浏览…」:借系统自己的对话框挑一个位置 ──────────────────────────────
@@ -237,7 +244,7 @@ pub enum Message {
     ConfigSourcePicked(bool),
     ConfigSourceSwitched(Result<String, String>),
     /// 设置页「环境检查」的结果(`env.report`),以及用户按下的「重新检查」。
-    EnvironmentLoaded(Result<Environment, String>),
+    EnvironmentLoaded(u64, Result<Environment, String>),
     EnvironmentReload,
     StopDone(Result<(), String>),
     Tick,
@@ -247,23 +254,19 @@ pub enum Message {
     /// 游戏列表），直接塞进枚举会把每一个 `Message` 都撑到几百字节 —— 而消息在
     /// 每条事件上都要移动一次。
     SyncStatusLoaded(Box<Result<SyncStatus, String>>),
+    SyncStatusRead(u64, u64, Box<Result<SyncStatus, String>>),
     SyncToggleEnabled(bool),
-    /// 那颗总开关的回包（`Ok(())` = 后端已经跟上）。**它自己会保存**，所以`Ok` 时不动
-    /// `settings_dirty`（用户手上别的编辑一个字都没动）。
+    /// 总开关单独保存，不动普通设置草稿。
     SyncToggleEnabledSaved(Result<(), String>),
     BackgroundAutoSyncToggled(bool),
     BackgroundAutoSyncSaved(Result<bool, String>),
     BackgroundSyncRequested(Result<(), String>),
-    DetailSyncLoaded(String, Result<SyncGameRow, String>),
+    DetailSyncLoaded(u64, String, Result<SyncGameRow, String>),
     SyncField(SyncField, String),
-    /// 换引擎（`rclone` / `kopia`）。只改表单，随"保存设置"一起提交。
+    /// 换引擎（`rclone` / `kopia`），单独保存。
     SyncEngineSelected(String),
     /// 引擎那一次提交的回包。`Ok(true)` = 这次**真的换掉了**引擎，界面要把
     /// daemon 那条警告说出来（换引擎之后另一个引擎传的版本读不出来，且不报错）。
-    ///
-    /// 它和 [`Message::SyncSettingsSaved`] 分开，是因为两者对
-    /// `sync_form.settings_dirty` 的处理相反：换引擎只提交了 engine 一个字段，
-    /// 用户手上那些还没保存的编辑一个字都没动，不能被当成"已保存"。
     SyncEngineSaved(Result<bool, String>),
     /// kopia 仓库密码：它不是 `[sync]` 里的设置项，所以不走 [`SyncField`]。
     SyncKopiaPasswordChanged(String),
@@ -271,8 +274,7 @@ pub enum Message {
     /// `Ok(true)` = 清除成功，回到默认密码。
     SyncKopiaPasswordSaved(Result<bool, String>),
     SyncSaveSettings,
-    /// `Ok(true)` = 这一笔里有引擎变更，那条"对面数据看不见"的警告要说出来。
-    SyncSettingsSaved(Result<bool, String>),
+    SyncSettingsSaved(Result<(), String>),
     SyncSaveCredentials,
     SyncCredentialsSaved(Result<(), String>),
     SyncClearCredentials,
@@ -330,13 +332,17 @@ pub enum Message {
     SyncUnlocked(Result<(), String>),
     SyncSetMasterPassword,
     SyncMasterSaved(Result<FormMsg, String>),
+    SyncStorageRequested(i32),
+    SyncStorageCancelled,
+    SyncStorageConfirmed,
+    SyncStorageSaved(Result<FormMsg, String>),
     /// 锁上主密码凭据文件(密钥只留在内存里),以及删掉它(里面的凭据一起消失)。
     SyncLockCredentials,
     SyncCredentialsLocked(Result<(), String>),
     SyncMasterDeleteRequested,
     SyncMasterDeleteCancelled,
     SyncMasterDeleteConfirmed,
-    SyncMasterDeleted(Result<(), String>),
+    SyncMasterDeleted(Result<Option<String>, String>),
     SyncNow(Option<String>),
     SyncNowDone(Result<FormMsg, String>),
     SyncRestoreRequested(String, Option<String>),
@@ -345,6 +351,7 @@ pub enum Message {
     /// 横幅（§6.8 A）：进了某一页 ⇒ **异步**问一次"三方现在长什么样"。
     SyncSnapshotRequested(String),
     SyncSnapshotLoaded(Box<Result<SyncSnapshot, String>>),
+    SyncSnapshotRead(u64, Box<Result<SyncSnapshot, String>>),
     /// 冲突弹窗（§6.8 B）那三颗按钮：用云端覆盖本机 / 保留本机（结束后上传）/ 稍后再说。
     SyncConflictResolve(ConflictAction),
     /// 「保留本机」那块牌子立好了（`sync.allow_upload` 的回话）。

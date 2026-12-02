@@ -68,6 +68,9 @@ pub use unsupported::UnsupportedScaleEngine as PlatformEngine;
 /// Everything needed to start (or start watching) one game.
 #[derive(Debug, Clone)]
 pub struct LaunchSpec<'a> {
+    /// 已发布的启动日志；仅由 Linux 上实际启动游戏的请求提供。
+    #[cfg(unix)]
+    pub launch_log: Option<&'a crate::logs::launch::LaunchLog>,
     /// Id of the game this session belongs to.
     pub game_id: &'a str,
     /// Executable to run (through wine). Unused for a watch session.
@@ -79,6 +82,9 @@ pub struct LaunchSpec<'a> {
     pub game_dir: &'a Path,
     /// Wine prefix to run under, when one could be resolved.
     pub wine_prefix: Option<&'a Path>,
+    /// Machine-wide gamescope override, read anew for each launch.
+    #[cfg(unix)]
+    pub gamescope_path: Option<&'a Path>,
     /// Scaling to apply to this launch.
     pub profile: &'a ScaleProfile,
     /// Process whose lifetime defines the session. Needed to make a session
@@ -247,9 +253,9 @@ pub struct ScaleStatus {
 /// 也没有任何地方 match 它们,所以如实 `#[cfg(unix)]`。
 #[derive(Debug, thiserror::Error)]
 pub enum ScaleError {
-    #[error("gamescope not found")]
+    #[error("找不到可执行的 gamescope：{0}")]
     #[cfg(unix)]
-    GamescopeNotFound,
+    GamescopeNotFound(String),
 
     #[error("gamescope failed to start: {0}")]
     #[cfg(unix)]

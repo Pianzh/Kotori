@@ -58,9 +58,13 @@ async fn a_master_password_seals_the_credentials_and_survives_a_restart() {
         uuid::Uuid::new_v4()
     ));
     let path = dir.join("secrets.json");
+    let config_path = dir.join("config.toml");
 
     // --- a machine with nothing but a session store ---------------------
-    let daemon = Daemon::with_keyring_at(daemon_config(), Keyring::memory(), path.clone());
+    let config = daemon_config();
+    crate::config::save_to(&config_path, &config).unwrap();
+    let daemon = Daemon::with_keyring_at(config, Keyring::memory(), path.clone())
+        .with_config_path(config_path.clone());
     call(
         &daemon,
         "sync.set_credentials",
@@ -97,7 +101,9 @@ async fn a_master_password_seals_the_credentials_and_survives_a_restart() {
     assert_eq!(status["result"]["keyring"]["ephemeral"], false, "{status}");
 
     // --- the same machine after a restart ------------------------------
-    let restarted = Daemon::with_master_file(daemon_config(), path.clone());
+    let restarted =
+        Daemon::with_master_file(crate::config::load_at(&config_path).unwrap(), path.clone())
+            .with_config_path(config_path.clone());
     let status = call(&restarted, "sync.status", "").await;
     assert_eq!(
         status["result"]["keyring"]["store"]["kind"],
@@ -167,6 +173,25 @@ async fn a_master_password_seals_the_credentials_and_survives_a_restart() {
         2
     );
 
+    let switch = call(
+        &restarted,
+        "sync.set_credential_storage",
+        r#"{"credential_storage":"plain-file"}"#,
+    )
+    .await;
+    assert_eq!(switch["result"]["store"]["kind"], "plain-file", "{switch}");
+    assert!(!path.exists());
+    let configured = crate::config::load_at(&config_path).unwrap();
+    assert_eq!(
+        configured.sync.credential_storage,
+        Some(crate::config::CredentialStorage::PlainFile)
+    );
+    let plain = Keyring::plain_file(dir.join("credentials.json"));
+    assert_eq!(
+        plain.get(SecretKey::B2AppKey).unwrap().as_deref(),
+        Some("K005appkey")
+    );
+
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -180,8 +205,10 @@ async fn the_master_file_can_be_deleted_even_while_it_is_locked() {
         uuid::Uuid::new_v4()
     ));
     let path = dir.join("secrets.json");
+    let config_path = dir.join("config.toml");
 
-    let daemon = Daemon::with_keyring_at(daemon_config(), Keyring::memory(), path.clone());
+    let daemon = Daemon::with_keyring_at(daemon_config(), Keyring::memory(), path.clone())
+        .with_config_path(config_path.clone());
     call(
         &daemon,
         "sync.set_credentials",
@@ -197,7 +224,9 @@ async fn the_master_file_can_be_deleted_even_while_it_is_locked() {
     assert!(path.is_file(), "凭据文件应当被创建");
 
     // 重启后文件是锁着的 —— 正是"忘了主密码"的那种状态。
-    let restarted = Daemon::with_master_file(daemon_config(), path.clone());
+    let restarted =
+        Daemon::with_master_file(crate::config::load_at(&config_path).unwrap(), path.clone())
+            .with_config_path(config_path);
     assert_eq!(
         call(&restarted, "sync.status", "").await["result"]["keyring"]["store"]["locked"],
         true
@@ -210,8 +239,8 @@ async fn the_master_file_can_be_deleted_even_while_it_is_locked() {
     // 没有文件后端了,而且如实说现在用哪一级 —— 但不断言是哪一级:
     // 这台机器上有没有真密钥环不是这个测试能决定的。
     let status = call(&restarted, "sync.status", "").await;
-    assert_ne!(
-        status["result"]["keyring"]["store"]["kind"], "encrypted-file",
+    assert_eq!(
+        status["result"]["keyring"]["store"]["kind"], "plain-file",
         "文件都没了,不该还说自己在用文件后端: {status}"
     );
 
@@ -346,7 +375,7 @@ async fn a_launch_never_fails_because_sync_is_broken() {
     assert!(report["error"].is_string(), "{report}");
 }
 
-/// `[sync]` 里**每一个**键，`SettingsPatch` 都必须收得下；它不认识的键必须当场报错。
+/// `[sync]` 的每个字段都必须被对应的 RPC 收下；凭据存放方式走专用的迁移 RPC。
 ///
 /// 这条盯着"界面加了新设置、daemon 忘了跟上"。少了 `deny_unknown_fields`，serde 对不
 /// 认识的键**默认不吭声** —— 调用方发了等于没发，还拿到 `success: true`（写
@@ -356,7 +385,7 @@ async fn a_launch_never_fails_because_sync_is_broken() {
 /// ⚠ 它管不了"字段收了、却忘了写应用代码"那种：那种 bug 得看值有没有真的变，
 /// 见 `tests/ipc_e2e/sync.rs::every_sync_setting_can_actually_be_changed`。
 #[test]
-fn every_sync_config_key_is_accepted_by_the_settings_patch() {
+fn every_sync_config_key_is_accepted_by_its_settings_rpc() {
     let config = serde_json::to_value(crate::config::SyncConfig::default()).unwrap();
     let fields = config.as_object().expect("[sync] 该是个表");
     assert!(!fields.is_empty(), "SyncConfig 不该是空的");
@@ -365,8 +394,13 @@ fn every_sync_config_key_is_accepted_by_the_settings_patch() {
     for (key, sample) in fields {
         let mut body = serde_json::Map::new();
         body.insert(key.clone(), sample.clone());
-        serde_json::from_value::<SettingsPatch>(Value::Object(body))
-            .unwrap_or_else(|e| panic!("daemon 收不下 [sync] 的 `{key}`：{e}"));
+        let result = if key == "credential_storage" {
+            serde_json::from_value::<super::CredentialStorageRequest>(Value::Object(body))
+                .map(|_| ())
+        } else {
+            serde_json::from_value::<SettingsPatch>(Value::Object(body)).map(|_| ())
+        };
+        result.unwrap_or_else(|e| panic!("daemon 收不下 [sync] 的 `{key}`：{e}"));
     }
 
     // 反过来那一半：多一个键（界面上拼错一个字母）必须报错，而不是被当成没问题。

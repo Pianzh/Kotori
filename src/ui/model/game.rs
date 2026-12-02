@@ -59,7 +59,7 @@ impl MountRef {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UiGame {
     pub id: String,
     pub name: String,
@@ -253,6 +253,25 @@ impl Draft {
             && self.launch_args.trim() == stored.launch_args.trim()
             && self.save_paths == stored.save_paths
             && profile_from_draft(self).ok() == profile_from_draft(&stored).ok()
+    }
+
+    /// 按输入框里的原文比较；两个解析失败的值也可能是不同的编辑。
+    pub(in crate::ui) fn auto_fields_match(&self, stored: &Self) -> bool {
+        self.profile_name == stored.profile_name
+            && self.launch_args == stored.launch_args
+            && self.direct_launch == stored.direct_launch
+            && self.auto_watch == stored.auto_watch
+            && self.process_name == stored.process_name
+            && self.algo == stored.algo
+            && self.sharpness == stored.sharpness
+            && self.internal_w == stored.internal_w
+            && self.internal_h == stored.internal_h
+            && self.output_w == stored.output_w
+            && self.output_h == stored.output_h
+            && self.scale_ratio == stored.scale_ratio
+            && self.fullscreen == stored.fullscreen
+            && self.framerate == stored.framerate
+            && self.gamescope_args == stored.gamescope_args
     }
 }
 

@@ -83,8 +83,8 @@ export component AppNav inherits Rectangle {
                             horizontal-stretch: 1;
                             overflow: elide;
                         }
-                        if can-reconnect : StdButton {
-                            label: "重连";
+                        StdButton {
+                            label: can-reconnect ? "重连" : "刷新";
                             button-width: 62px;
                             clicked => { root.refresh(); }
                         }

@@ -32,11 +32,13 @@ impl App {
         self.sync_banner.requested(game_id);
         let socket = self.daemon_socket.clone();
         let id = game_id.to_string();
+        let generation = self.refresh.view_generation;
         // ⚠ **不用 `self.activity`**：底部那行"正在…"是给用户主动发起的动作用的，而这一趟
         // 是"进页面顺手核对一次" —— 每次进页面都弹一行状态栏反而像出了什么事。
-        Task::perform(async move { sync_snapshot(&socket, &id).await }, |result| {
-            Message::SyncSnapshotLoaded(Box::new(result))
-        })
+        Task::perform(
+            async move { sync_snapshot(&socket, &id).await },
+            move |result| Message::SyncSnapshotRead(generation, Box::new(result)),
+        )
     }
 
     /// 冲突弹窗那一问的来处：`game.launch` 回包里 `sync_pull.ask.kind`（§6.8 B）。
@@ -69,6 +71,12 @@ impl App {
     pub(super) fn update_banner(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::SyncSnapshotRequested(game_id) => self.banner_requested(&game_id),
+            Message::SyncSnapshotRead(generation, result) => {
+                if generation == self.refresh.view_generation {
+                    return self.update_banner(Message::SyncSnapshotLoaded(result));
+                }
+                Task::none()
+            }
             Message::SyncSnapshotLoaded(result) => {
                 match *result {
                     Ok(snapshot) => self.sync_banner.loaded(snapshot),

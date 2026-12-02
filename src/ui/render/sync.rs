@@ -65,6 +65,12 @@ pub(super) fn push_sync(ui: &mut Ui) {
         f.set_connection_revealed(v)
     });
     push_bool(f.get_busy(), form.busy, |v| f.set_busy(v));
+    push_bool(f.get_confirm_storage(), form.confirm_storage, |v| {
+        f.set_confirm_storage(v)
+    });
+    push_int(f.get_pending_storage(), form.pending_storage, |v| {
+        f.set_pending_storage(v)
+    });
     push_bool(
         f.get_confirm_master_delete(),
         form.confirm_master_delete,
@@ -114,7 +120,9 @@ pub(super) fn push_sync(ui: &mut Ui) {
     });
     push_str(
         f.get_kopia_password_state(),
-        if kopia_password_set {
+        if status.store_locked || !status.store_problem.is_empty() {
+            "无法读取凭据存储"
+        } else if kopia_password_set {
             "已自己设置(存在凭据库里)"
         } else {
             "默认的 kotori"
@@ -149,6 +157,17 @@ pub(super) fn push_sync(ui: &mut Ui) {
     push_bool(f.get_store_locked(), status.store_locked, |v| {
         f.set_store_locked(v)
     });
+    push_str(f.get_store_problem(), &status.store_problem, |v| {
+        f.set_store_problem(v)
+    });
+    push_bool(
+        f.get_system_storage_supported(),
+        status.system_storage_supported,
+        |v| f.set_system_storage_supported(v),
+    );
+    push_bool(f.get_can_start_empty(), status.can_start_empty, |v| {
+        f.set_can_start_empty(v)
+    });
     push_bool(
         f.get_can_delete_credentials(),
         has_key_id || has_app_key,
@@ -156,7 +175,11 @@ pub(super) fn push_sync(ui: &mut Ui) {
     );
     push_str(
         f.get_credentials_label(),
-        &credentials_label(has_key_id, has_app_key, status.store().name()),
+        &if status.store_locked || !status.store_problem.is_empty() {
+            "当前无法读取凭据".to_string()
+        } else {
+            credentials_label(has_key_id, has_app_key, status.store().name())
+        },
         |v| f.set_credentials_label(v),
     );
     push_str(
@@ -264,7 +287,7 @@ mod tests {
             CredentialStore::from_wire("plain-file"),
             CredentialStore::Plain
         );
-        assert_eq!(CredentialStore::default(), CredentialStore::System);
+        assert_eq!(CredentialStore::default(), CredentialStore::Plain);
         assert_eq!(CredentialStore::Plain.name(), "明文凭据文件");
         let note = CredentialStore::Plain.saved_note("凭据");
         assert!(note.contains("0600"), "{note}");
@@ -281,8 +304,7 @@ mod tests {
             CredentialStore::from_wire("session-only"),
             CredentialStore::Session
         );
-        // 不认识的答复按最坏情况算:当作系统密钥环,不吓唬用户。
-        assert_eq!(CredentialStore::from_wire(""), CredentialStore::System);
+        assert_eq!(CredentialStore::from_wire(""), CredentialStore::Plain);
 
         // 三级各有各的说法,不能都叫"密钥环"。
         let names = [

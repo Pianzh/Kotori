@@ -18,6 +18,10 @@ pub(super) fn handles(message: &Message) -> bool {
             | Message::SyncUnlocked(_)
             | Message::SyncSetMasterPassword
             | Message::SyncMasterSaved(_)
+            | Message::SyncStorageRequested(_)
+            | Message::SyncStorageCancelled
+            | Message::SyncStorageConfirmed
+            | Message::SyncStorageSaved(_)
             | Message::SyncLockCredentials
             | Message::SyncCredentialsLocked(_)
             | Message::SyncMasterDeleteRequested
@@ -97,6 +101,40 @@ impl App {
                 }
                 self.reload_sync()
             }
+            Message::SyncStorageRequested(mode) => {
+                if !self.sync_form.busy {
+                    self.sync_form.pending_storage = mode;
+                    self.sync_form.confirm_storage = true;
+                    self.sync_form.confirm_master_delete = false;
+                }
+                Task::none()
+            }
+            Message::SyncStorageCancelled => {
+                self.sync_form.confirm_storage = false;
+                Task::none()
+            }
+            Message::SyncStorageConfirmed => {
+                if !self.sync_form.confirm_storage || self.sync_form.busy {
+                    return Task::none();
+                }
+                self.sync_form.confirm_storage = false;
+                let mode = self.sync_form.pending_storage;
+                let storage = if mode == 0 { "system" } else { "plain-file" };
+                self.sync_form.busy = true;
+                self.sync_form.msg = None;
+                let socket = self.daemon_socket.clone();
+                self.activity(
+                    "切换凭据存放方式",
+                    async move { set_credential_storage(&socket, storage, mode == 4).await },
+                    Message::SyncStorageSaved,
+                )
+            }
+            Message::SyncStorageSaved(result) => {
+                self.sync_form.busy = false;
+                self.sync_form.master_password.clear();
+                self.sync_form.msg = Some(result.unwrap_or_else(FormMsg::error));
+                self.reload_sync()
+            }
             Message::SyncLockCredentials => {
                 if self.sync_form.busy {
                     return Task::none();
@@ -119,6 +157,7 @@ impl App {
                 self.reload_sync()
             }
             Message::SyncMasterDeleteRequested => {
+                self.sync_form.confirm_storage = false;
                 self.sync_form.confirm_master_delete = true;
                 Task::none()
             }
@@ -144,7 +183,10 @@ impl App {
             Message::SyncMasterDeleted(result) => {
                 self.sync_form.busy = false;
                 self.sync_form.msg = Some(match result {
-                    Ok(()) => FormMsg::ok("已删除主密码凭据文件（存在里面的凭据一起消失了）"),
+                    Ok(None) => FormMsg::ok(
+                        "已切换到明文文件；主密码文件已删除，里面的凭据一起消失。继续同步前请重新输入凭据。",
+                    ),
+                    Ok(Some(warning)) => FormMsg::error(warning),
                     Err(e) => FormMsg::error(format!("删除凭据文件失败: {e}")),
                 });
                 self.reload_sync()
@@ -172,12 +214,16 @@ mod tests {
             Message::SyncUnlocked(Ok(())),
             Message::SyncSetMasterPassword,
             Message::SyncMasterSaved(Ok(FormMsg::ok("凭据已加密保存到 /tmp/x"))),
+            Message::SyncStorageRequested(3),
+            Message::SyncStorageCancelled,
+            Message::SyncStorageConfirmed,
+            Message::SyncStorageSaved(Ok(FormMsg::ok("存放方式已切换"))),
             Message::SyncLockCredentials,
             Message::SyncCredentialsLocked(Ok(())),
             Message::SyncMasterDeleteRequested,
             Message::SyncMasterDeleteCancelled,
             Message::SyncMasterDeleteConfirmed,
-            Message::SyncMasterDeleted(Ok(())),
+            Message::SyncMasterDeleted(Ok(None)),
         ];
         for message in messages {
             assert!(

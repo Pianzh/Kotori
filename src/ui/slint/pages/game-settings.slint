@@ -29,6 +29,7 @@ import { GameLaunchGroup } from "game-launch.slint";
 import { GameScaleAdvancedGroup, GameScaleGroup } from "game-scale.slint";
 import { GameSyncGroup } from "game-sync.slint";
 import { GameVersionsBoard, GameVersionsPage } from "game-versions.slint";
+import { LogBoard, LogViewer } from "log-viewer.slint";
 
 
 
@@ -54,6 +55,7 @@ export component GameSettingsPage inherits Rectangle {
     in property <bool> saves-dirty: false;
     // 这台机器读不读得到挂载表（Windows 上读不到 ⇒ 引用填了也不生效）。
     in property <bool> mount-supported: true;
+    in property <bool> is-windows: false;
     in property <string> saved-msg: "";
     in property <bool> saved-ok: true;
     in property <bool> confirm-delete: false;
@@ -186,6 +188,7 @@ export component GameSettingsPage inherits Rectangle {
     ScrollView {
         // 见 `games.slint` 里的长注释:fluent 默认关掉拖拽滚动,没有滚轮的机器要靠这一行。
         mouse-drag-pan-enabled: true;
+        visible: LogBoard.mode != 1 || LogBoard.game-id != root.game.id;
         VerticalLayout {
             padding-left: root.revealed ? 28px : 68px;
             animate padding-left { duration: 260ms; easing: ease-out; }
@@ -197,9 +200,11 @@ export component GameSettingsPage inherits Rectangle {
             // ── 头部:返回 + 游戏名 + 动作 ──────────────────────────────
                 GameHeader {
                     game: root.game;
+                    show-wine-log: !root.is-windows;
                     confirm-stop: root.confirm-stop;
                     back => { root.back(); }
                     toggle-run => { root.toggle-run(); }
+                    open-wine-log => { LogBoard.open-wine(root.game.id); }
                     stop-cancelled => { root.stop-cancelled(); }
                 }
 
@@ -443,4 +448,8 @@ export component GameSettingsPage inherits Rectangle {
     // 这一款身份的云端存档：整页盖在最上面（连上面那两个下拉也盖住）。它与本页共用
     // `game-open` —— 关掉就回到这里，左侧导航一动不动。状态在 `game-versions.slint` 里。
     if GameVersionsBoard.open : GameVersionsPage { }
+    if !root.is-windows && LogBoard.mode == 1 && LogBoard.game-id == root.game.id : LogViewer {
+        is-wine: true;
+        title: "Wine 启动日志 · " + root.game.name;
+    }
 }

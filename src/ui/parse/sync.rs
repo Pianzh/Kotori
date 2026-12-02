@@ -58,6 +58,13 @@ pub(in crate::ui) fn parse_sync_status(value: &Value) -> Result<SyncStatus, Stri
             .get("keyring")
             .map(|keyring| str_field(keyring, "backend"))
             .unwrap_or_default(),
+        store_problem: str_field(&value["keyring"], "problem"),
+        system_storage_supported: value["keyring"]["system_supported"]
+            .as_bool()
+            .unwrap_or(false),
+        can_start_empty: value["keyring"]["can_start_empty"]
+            .as_bool()
+            .unwrap_or(false),
         store_kind: value
             .get("keyring")
             .and_then(|keyring| keyring.get("store"))

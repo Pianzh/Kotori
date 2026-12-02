@@ -1,0 +1,24 @@
+import { CardRow, Group, SectionTitle } from "../widgets/card.slint";
+import { StdButton } from "../widgets/buttons.slint";
+import { LogBoard, LogViewer } from "log-viewer.slint";
+
+export component SettingsLogsEntry inherits VerticalLayout {
+    spacing: 8px;
+    SectionTitle { text: "日志"; }
+    Group {
+        CardRow {
+            interactive: false;
+            title: "Kotori 日志";
+            description: "查看界面、守护进程和界面崩溃报告。";
+            StdButton {
+                label: "查看日志";
+                button-width: 92px;
+                clicked => { LogBoard.open-kotori(); }
+            }
+        }
+    }
+}
+
+export component SettingsLogsPage inherits LogViewer {
+    title: "Kotori 日志";
+}

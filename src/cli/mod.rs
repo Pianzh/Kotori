@@ -21,8 +21,18 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    #[cfg(unix)]
+    #[command(hide = true)]
+    LaunchLogRelay {
+        #[arg(long)]
+        stderr: bool,
+    },
     /// Start daemon mode
-    Daemon,
+    Daemon {
+        /// Used by the automatic launcher when both standard streams already point at daemon.log.
+        #[arg(long, hide = true)]
+        stdio_logged: bool,
+    },
     /// Start UI mode
     Ui,
     /// Launch a game

@@ -246,11 +246,7 @@ impl App {
                         self.auto_filled_name.clear();
                         self.add_match.reset();
 
-                        let mut tasks = vec![self.activity(
-                            "重新载入游戏库",
-                            async { load_without_booting().await },
-                            Message::GamesLoaded,
-                        )];
+                        let mut tasks = vec![self.read_library(true)];
                         if let Some((cloud_key, cloud_id, cloud_name)) = binding {
                             // 用户在本页看到的那一条:添加之后顺手认领(见 `sync.pair`)。
                             // 认领失败**不影响**上面那句"已添加"。

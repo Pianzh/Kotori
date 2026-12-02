@@ -47,7 +47,7 @@ pub(crate) fn sync_cli(rt: &tokio::runtime::Runtime, action: SyncCommand) -> any
         }
         SyncCommand::MasterPassword => {
             println!(
-                "主密码用来加密凭据文件（本机没有系统密钥环时用它）。\n\
+                "主密码用来加密本机的凭据文件。\n\
                  它只由你保管：我们不会存它，忘了就打不开这个文件。"
             );
             let password = prompt_password("主密码（至少 8 位）: ")?;
@@ -69,11 +69,16 @@ pub(crate) fn sync_cli(rt: &tokio::runtime::Runtime, action: SyncCommand) -> any
                 .await
             });
             match result {
-                Ok(value) => println!(
-                    "已加密保存 {} 条凭据到 {}",
-                    value["count"].as_u64().unwrap_or(0),
-                    value["path"].as_str().unwrap_or("?")
-                ),
+                Ok(value) => {
+                    println!(
+                        "已加密保存 {} 条凭据到 {}",
+                        value["count"].as_u64().unwrap_or(0),
+                        value["path"].as_str().unwrap_or("?")
+                    );
+                    if let Some(warning) = value["plain_warning"].as_str() {
+                        eprintln!("{warning}");
+                    }
+                }
                 Err(e) => {
                     eprintln!("{e}");
                     std::process::exit(1);

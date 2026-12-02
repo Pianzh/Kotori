@@ -170,8 +170,13 @@ pub(super) async fn start_direct_session(
     let mut command = build_command(spec, &cwd);
     #[cfg(unix)]
     command.process_group(0);
+    #[cfg(unix)]
+    if let Some(log) = spec.launch_log {
+        log.attach(&mut command);
+    }
 
     let mut child = command.spawn().map_err(spawn_error)?;
+    drop(command);
 
     // Catch "exited immediately" (bad path, missing DLL, ...) instead of
     // reporting a session that dies before it was ever alive.
@@ -198,6 +203,10 @@ pub(super) async fn start_direct_session(
             "我们启动的那个进程已经退出（{status}），但 {} 还在跑：按启动器交接继续",
             spec.exe
         );
+        #[cfg(unix)]
+        if let Some(log) = spec.launch_log {
+            log.note(&format!("启动器提前退出（{status}），已交接给游戏进程。\n"));
+        }
     }
 
     let pid = child.id().unwrap_or(0);

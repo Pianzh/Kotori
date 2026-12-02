@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Daemon;
-use crate::config::{SyncConfig, SyncEngine};
+use crate::config::{CredentialStorage, SyncConfig, SyncEngine};
 use crate::secrets::{Keyring, SecretKey};
 use crate::sync::{
     self, SaveTarget,
@@ -46,6 +46,7 @@ pub(super) struct SyncState {
     /// 新目录,凭据也得跟过去(见 [`Self::relocate_credentials`],BUG-27)。
     paths: Mutex<CredentialPaths>,
     records: Mutex<HashMap<String, SyncRecord>>,
+    pub(super) ui_revision: std::sync::atomic::AtomicU64,
     /// 「本次启动前跟云端对上过账」的账本（PLATFORMS.md §6.6 闸门 b）：退出上传那道闸门与
     /// `sync.status` 都读它（一处记账、两处看同一份）；立/撤的时机写在 [`LaunchSync`] 头上。
     launch_sync: LaunchSync,
@@ -57,21 +58,17 @@ pub(super) struct SyncState {
 
 /// 两个凭据文件的位置:主密码加密的那份,与默认的明文那份。它们永远是同一目录
 /// 的邻居(见 `config::secrets_path` / `config::plain_secrets_path`)。
-struct CredentialPaths {
+pub(super) struct CredentialPaths {
     secrets: std::path::PathBuf,
     plain: std::path::PathBuf,
 }
 
 impl SyncState {
-    /// The best store this machine can offer (明文文件 → 密钥环 → 主密码文件,见
-    /// `Keyring::open_default` 的顺序说明)。
-    ///
-    /// **便携配置是例外**:那时候只看文件、不碰系统密钥环 —— 密钥环里的东西带
-    /// 不走(见 [`Keyring::open_portable`],BUG-27)。
-    pub(super) fn system() -> Self {
+    /// 打开配置选定的后端，不按桌面会话自动切换。
+    pub(super) fn system(storage: Option<CredentialStorage>) -> Self {
         let path = crate::config::secrets_path();
         let plain = crate::config::plain_secrets_path();
-        let keyring = Keyring::open_at(&path, &plain, crate::config::is_portable_config());
+        let keyring = Keyring::open_at(storage, &path, &plain, crate::config::is_portable_config());
         Self::new(keyring, path, plain)
     }
 
@@ -87,6 +84,7 @@ impl SyncState {
                 plain: plain_path,
             }),
             records: Mutex::new(HashMap::new()),
+            ui_revision: Default::default(),
             launch_sync: LaunchSync::new(),
             digests: crate::sync::digest_cache::DigestCache::new(),
         }
@@ -116,13 +114,17 @@ impl SyncState {
     /// 失败时**不改**记下来的路径,调用方(切来源那条 RPC)因此会在切配置**之前**
     /// 报错 —— 宁可什么都不切,也不要留下"配置去了便携目录、凭据还在老地方"这种
     /// 半截状态,那正是这条 bug 的样子。
-    pub(super) fn relocate_credentials(
+    pub(super) fn prepare_credential_relocation(
         &self,
         target: &std::path::Path,
         portable: bool,
-    ) -> Result<(), String> {
+    ) -> Result<Option<(CredentialPaths, Keyring)>, String> {
+        let keyring = self.keyring();
+        if portable && keyring.storage() == Some(CredentialStorage::System) {
+            return Err("便携配置不支持系统密钥环，请先在云同步设置里把凭据迁移至文件".into());
+        }
         if crate::config::secrets_path_is_pinned() {
-            return Ok(());
+            return Ok(None);
         }
         let dir = target.parent().unwrap_or_else(|| std::path::Path::new("."));
         let secrets = dir.join("secrets.json");
@@ -133,22 +135,23 @@ impl SyncState {
                 .lock()
                 .map_err(|_| "凭据路径记录坏了".to_string())?;
             if paths.secrets == secrets && paths.plain == plain {
-                return Ok(());
+                return Ok(None);
             }
         }
-        let moved = self
-            .keyring()
-            .relocate(&secrets, &plain, portable)
+        let moved = keyring
+            .relocate(&secrets, &plain)
             .map_err(|e| format!("把凭据搬到 {} 失败: {e}", dir.display()))?;
-        self.adopt(moved);
-        let mut paths = self
-            .paths
-            .lock()
-            .map_err(|_| "凭据路径记录坏了".to_string())?;
-        paths.secrets = secrets;
-        paths.plain = plain;
-        tracing::info!("凭据已跟随配置搬到 {}", dir.display());
-        Ok(())
+        Ok(Some((CredentialPaths { secrets, plain }, moved)))
+    }
+
+    pub(super) fn commit_credential_relocation(
+        &self,
+        prepared: Option<(CredentialPaths, Keyring)>,
+    ) {
+        if let Some((paths, store)) = prepared {
+            self.adopt(store);
+            *self.paths.lock().unwrap_or_else(|error| error.into_inner()) = paths;
+        }
     }
 
     /// Use one specific store, and never second-guess it (tests do this).
@@ -185,12 +188,6 @@ impl SyncState {
     }
 
     /// The store in use.
-    ///
-    /// ⚠ 这里从前还有一段"落到内存后端了就重新探一遍密钥环、起来了就把凭据接管过去"的
-    /// 逻辑 —— 那段路**到不了**:明文凭据文件永远能当兜底,所以生产路径上不存在
-    /// session-only 这一级(ADR-014 写的四级里只有三级可达)。2026-09-13 删掉,连同
-    /// 它那个恒为 `false` 的 `retry_backend` 开关;密钥环晚一步起来的情况,重启
-    /// daemon 就会在启动时走"把明文搬进密钥环"那一条。
     pub(super) fn keyring(&self) -> Keyring {
         let Ok(current) = self.keyring.lock() else {
             return Keyring::memory();
@@ -234,6 +231,8 @@ impl SyncState {
                     detail,
                 },
             );
+            self.ui_revision
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -262,6 +261,9 @@ pub(super) struct SettingsPatch {
     engine: Option<SyncEngine>,
     endpoint: Option<String>,
     bucket: Option<String>,
+    /// 旧配置展示的默认桶；检查与写入在同一笔配置事务中完成。
+    #[serde(default)]
+    use_default_bucket_if_empty: bool,
     prefix: Option<String>,
     keep_versions: Option<u32>,
     /// 两个引擎的可执行文件在哪（空串 = 清掉，回到"自己找"）。
@@ -320,9 +322,11 @@ impl Daemon {
             || patch.prefix.is_some();
         let background_only = patch.background_auto_sync.is_some()
             && !touches_target
+            && !patch.use_default_bucket_if_empty
             && patch.keep_versions.is_none()
             && patch.rclone_binary.is_none()
             && patch.kopia_binary.is_none();
+        let mut default_bucket_applied = false;
         let value = self
             .mutate_config(|config| {
                 let mut candidate = config.sync.clone();
@@ -330,6 +334,14 @@ impl Daemon {
 
                 if let Some(enabled) = patch.enabled {
                     candidate.enabled = enabled;
+                }
+                // 点启用或确认默认桶时，只补事务读到的空值；显式提交的桶名优先。
+                if (patch.enabled == Some(true) || patch.use_default_bucket_if_empty)
+                    && patch.bucket.is_none()
+                    && candidate.bucket.trim().is_empty()
+                {
+                    candidate.bucket = crate::config::DEFAULT_SYNC_BUCKET.to_owned();
+                    default_bucket_applied = true;
                 }
                 if let Some(enabled) = patch.background_auto_sync {
                     candidate.background_auto_sync = enabled;
@@ -384,7 +396,7 @@ impl Daemon {
             .await?;
         // 存下来了才算数：顺手把本机那份索引缓存刷一次（后台，见那个方法上的说明）。
         // 只有碰到"云目标是哪一个"的那几个字段才值得刷 —— 改保留版本数不影响缓存。
-        self.refresh_index_after_settings(touches_target);
+        self.refresh_index_after_settings(touches_target || default_bucket_applied);
         Ok(value)
     }
 
@@ -491,6 +503,7 @@ mod actions;
 mod background;
 mod banner;
 mod credentials;
+pub(super) use credentials::CredentialStorageRequest;
 mod delete;
 mod exit_upload;
 mod identity;

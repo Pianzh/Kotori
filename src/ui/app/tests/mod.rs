@@ -58,14 +58,22 @@ fn saving_consumes_the_secrets_it_was_given_and_no_more() {
     assert!(app.sync_form.app_key.is_empty());
     assert_eq!(app.sync_form.bucket, "my-own-bucket");
 
-    // Once saved, the daemon is the truth again. (`Ok(false)` = 没换引擎，没有那条警告。)
-    let _ = app.update(Message::SyncSettingsSaved(Ok(false)));
-    assert!(!app.sync_form.settings_dirty);
+    // Once saved, the daemon is the truth again.
+    assert_eq!(
+        app.update(Message::SyncSaveSettings).into_effects().len(),
+        1
+    );
+    let _ = app.update(Message::SyncSettingsSaved(Ok(())));
+    assert!(!app.sync_form.settings_dirty());
     app.sync_form.apply(&status, &sync_payload()["settings"]);
     assert_eq!(app.sync_form.bucket, "kotori-saves");
 
     // A failed save keeps the user's text so they can correct it.
     let _ = app.update(Message::SyncField(SyncField::Bucket, "typo".into()));
+    assert_eq!(
+        app.update(Message::SyncSaveSettings).into_effects().len(),
+        1
+    );
     let _ = app.update(Message::SyncSettingsSaved(Err("boom".into())));
     app.sync_form.apply(&status, &sync_payload()["settings"]);
     assert_eq!(app.sync_form.bucket, "typo");
@@ -95,20 +103,26 @@ fn picking_an_engine_submits_it_in_the_same_click() {
 #[test]
 fn switching_the_engine_leaves_unsaved_edits_alone() {
     let (mut app, _task) = App::new();
-    app.sync_form.bucket = "typed-but-not-saved".into();
-    app.sync_form.settings_dirty = true;
+    app.update(Message::SyncField(
+        SyncField::Bucket,
+        "typed-but-not-saved".into(),
+    ));
 
     let _ = app.update(Message::SyncEngineSelected("kopia".into()));
     assert!(
-        app.sync_form.settings_dirty,
+        app.sync_form.settings_dirty(),
         "换引擎不该把别的编辑标成已保存"
     );
     assert_eq!(app.sync_form.bucket, "typed-but-not-saved");
 
-    // 提交失败时反过来：别让界面继续装着已经换了 —— 清掉 dirty，好让下面这次
-    // 刷新把配置里真正的值拉回来。
+    // 失败后重读引擎；独立保存失败不该放弃普通设置草稿。
     let _ = app.update(Message::SyncEngineSaved(Err("daemon 不在了".into())));
-    assert!(!app.sync_form.settings_dirty);
+    assert!(app.sync_form.settings_dirty());
+    let _ = app.update(Message::SyncStatusLoaded(Box::new(Ok(
+        sync_status_fixture(),
+    ))));
+    assert_eq!(app.sync_form.engine, "rclone");
+    assert_eq!(app.sync_form.bucket, "typed-but-not-saved");
 }
 
 /// 用户自己按的「停止服务」必须真的停得住 —— 界面的自愈逻辑(轮询后的重连、
@@ -369,7 +383,7 @@ fn flipping_the_master_switch_is_saved_right_away() {
         "而且它要挂在底部那条状态栏上"
     );
     assert!(
-        !app.sync_form.settings_dirty,
+        !app.sync_form.settings_dirty(),
         "它自己会保存，不该把自己标成「未保存」—— 那会冻住整个表单"
     );
 }

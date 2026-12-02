@@ -64,6 +64,10 @@ impl Daemon {
             })
             .await?;
         self.background_sync.game_changed(id);
+        #[cfg(unix)]
+        if let Err(error) = crate::logs::launch::remove(&self.launch_log_dir().await, id) {
+            tracing::warn!("清理已删除游戏的启动日志失败：{error}");
+        }
         Ok(reply)
     }
 
@@ -127,11 +131,27 @@ impl Daemon {
         };
 
         let mounts = crate::mount::MountTable::read();
-        let game_dir = game.resolved_game_dir_with(&mounts)?;
-        let exe_path = game.resolved_exe_with(&mounts)?;
-        if !game_dir.is_dir() || !exe_path.is_file() {
-            return Err("游戏目录或可执行文件不存在，请检查磁盘和游戏位置".into());
-        }
+        let paths = game.resolved_game_dir_with(&mounts).and_then(|game_dir| {
+            let exe = game.resolved_exe_with(&mounts)?;
+            if !game_dir.is_dir() || !exe.is_file() {
+                return Err("游戏目录或可执行文件不存在，请检查磁盘和游戏位置".into());
+            }
+            Ok((game_dir, exe))
+        });
+        let (game_dir, exe_path) = match paths {
+            Ok(paths) => paths,
+            Err(error) => {
+                #[cfg(unix)]
+                if let Some(log) = crate::logs::launch::LaunchLog::begin(
+                    &self.launch_log_dir().await,
+                    id,
+                    game.direct_launch,
+                ) {
+                    log.note(&format!("启动失败：{error}\n"));
+                }
+                return Err(error);
+            }
+        };
 
         // 云同步自检（用户 2026-09-22："云同步（打开游戏）前必须自检"）。整条路上
         // **只有一种情况会打断用户**：未定、指纹又认不出来 —— 那时**先不起游戏**，
@@ -210,23 +230,38 @@ impl Daemon {
         );
 
         let exe = exe_path.to_string_lossy().to_string();
+        #[cfg(unix)]
+        let launch_log = crate::logs::launch::LaunchLog::begin(
+            &self.launch_log_dir().await,
+            id,
+            game.direct_launch,
+        );
+        #[cfg(unix)]
+        let gamescope_path = self.config.read().await.launch.gamescope_path.clone();
         let spec = LaunchSpec {
             game_id: id,
+            #[cfg(unix)]
+            launch_log: launch_log.as_ref(),
             exe: &exe,
             args: &game.launch_args,
             game_dir: &game_dir,
             wine_prefix: Some(&wine_prefix),
+            #[cfg(unix)]
+            gamescope_path: gamescope_path.as_deref(),
             profile: &game.scale_profile,
             process_name: game.process_name.as_deref(),
             watch_only: false,
             direct_launch: game.direct_launch,
         };
 
-        let session = self
-            .engine
-            .start_session(&spec)
-            .await
-            .map_err(|e| e.to_string())?;
+        let session = self.engine.start_session(&spec).await.map_err(|error| {
+            let message = error.to_string();
+            #[cfg(unix)]
+            if let Some(log) = &launch_log {
+                log.note(&format!("启动失败：{message}\n"));
+            }
+            message
+        })?;
 
         // 档案里「游戏分辨率」空着时,让 gamescope 告诉我们游戏自己画的是多大,探到
         // 就填进档案(见 `scale_probe`)。**本次启动不生效** —— 命令行早发出去了,

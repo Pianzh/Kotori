@@ -11,7 +11,16 @@ use super::*;
 /// （`GamesLoaded`），那样提示 0.2 秒就被吃掉 —— 用户报的"顶部错误条一闪就没"。
 pub(in crate::ui) const ERROR_VISIBLE: std::time::Duration = std::time::Duration::from_secs(3);
 
+#[derive(Default)]
+pub(super) struct GamescopePathForm {
+    pub(super) input: String,
+    pub(super) dirty: bool,
+    pub(super) busy: bool,
+    pub(super) message: Option<FormMsg>,
+}
+
 pub struct App {
+    pub(super) refresh: super::update::refresh::RefreshState,
     pub(super) root_save_request: u64,
     pub(super) tab: Tab,
     pub(super) games: Vec<UiGame>,
@@ -100,6 +109,7 @@ pub struct App {
     pub(super) wine_prefix_dirty: bool,
     pub(super) wine_status: Option<WineStatus>,
     pub(super) wine_msg: Option<String>,
+    pub(super) gamescope: GamescopePathForm,
     /// 设置页:后台服务(守护进程)的手动启动 / 停止。
     ///
     /// `daemon_paused` 是用户**亲手**停掉服务之后立的旗:自动重连(每 3 秒的轮询、
@@ -127,6 +137,7 @@ pub struct App {
     pub(super) pick_token: i32,
     /// 设置页「环境检查」的结果;`None` = 还没问过。
     pub(super) environment: Option<Environment>,
+    pub(super) environment_generation: u64,
     /// 「从正在运行的进程里挑」:浮层在窗口根上,状态在这儿(入口只有添加游戏页)。
     /// ⚠ 名字带 `process_`,因为 `picker` 已经是「浏览…」那个文件对话框了。
     pub(super) process_picker: ProcessPicker,
@@ -194,6 +205,7 @@ impl App {
                 daemon_socket: socket,
                 daemon_connected: None,
                 loading: false,
+                refresh: Default::default(),
                 error: None,
                 error_generation: 0,
                 activity: None,
@@ -228,6 +240,7 @@ impl App {
                 wine_prefix_dirty: false,
                 wine_status: None,
                 wine_msg: None,
+                gamescope: GamescopePathForm::default(),
                 service_busy: false,
                 service_msg: None,
                 daemon_paused: false,
@@ -239,6 +252,7 @@ impl App {
                 picked_path: None,
                 pick_token: 0,
                 environment: None,
+                environment_generation: 0,
                 process_picker: ProcessPicker::default(),
                 confirm_stop: false,
                 config_source: ConfigSource::default(),
@@ -283,7 +297,12 @@ impl App {
     /// 拿草稿去填会把用户正在输入的内容一次次重置。
     pub(super) fn selected_game(&self) -> Option<&UiGame> {
         let id = self.selected.as_deref()?;
-        self.games.iter().find(|game| game.id == id)
+        self.games.iter().find(|game| game.id == id).or_else(|| {
+            self.refresh
+                .detail_baseline
+                .as_ref()
+                .filter(|game| game.id == id)
+        })
     }
 
     /// Minimum master password length as reported by the daemon (with a sane
@@ -296,20 +315,12 @@ impl App {
             .unwrap_or(8)
     }
 
-    /// 凭据现在存在哪一级(ADR-014 的三级存储)。还没读到 `sync.status` 时按系统
-    /// 密钥环算,与页面上的默认一致 —— 第一条消息不先把用户吓一跳。
+    /// 还没读到 `sync.status` 时，使用新配置的默认存放方式。
     pub(super) fn credential_store(&self) -> CredentialStore {
         self.sync_status
             .as_ref()
             .map(SyncStatus::store)
             .unwrap_or_default()
-    }
-
-    /// Re-read the sync status after a change.
-    pub(super) fn reload_sync(&self) -> Task<Message> {
-        Task::perform(async { load_sync_status().await }, |result| {
-            Message::SyncStatusLoaded(Box::new(result))
-        })
     }
 
     // ── 自动保存(没有「保存」按钮了,这一节就是那个按钮) ──────────────────
@@ -345,6 +356,14 @@ impl App {
     /// 按按钮那一组走同一条通道(`SaveGroup`);按钮在 `saving` 时是禁用的,所以
     /// "点了没反应"这件事不会发生。
     pub(super) fn begin_auto_save(&mut self) -> Task<Message> {
+        if let (Some(draft), Some(baseline)) = (&self.draft, &self.refresh.auto_baseline)
+            && draft.auto_fields_match(baseline)
+            && !self.save_in_flight.as_ref().is_some_and(|attempt| {
+                attempt.scope == SaveScope::Auto && attempt.draft.game_id == draft.game_id
+            })
+        {
+            return Task::none();
+        }
         self.begin_save(SaveScope::Auto)
     }
 

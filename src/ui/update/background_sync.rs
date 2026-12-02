@@ -2,6 +2,15 @@
 
 use super::super::*;
 
+pub(super) async fn load_detail_sync_row(socket: &Path, id: &str) -> Result<SyncGameRow, String> {
+    let params = crate::rpc::params([("id", Value::String(id.to_owned()))]);
+    let value = crate::rpc::call(socket, "sync.game_status", Some(params)).await?;
+    if value["id"].as_str() != Some(id) {
+        return Err("守护进程未返回当前游戏的同步状态".to_string());
+    }
+    Ok(parse_sync_game_row(&value))
+}
+
 pub(super) fn handles(message: &Message) -> bool {
     matches!(
         message,
@@ -81,20 +90,13 @@ impl App {
 
     pub(super) fn load_detail_sync(&self, id: String) -> Task<Message> {
         let socket = self.daemon_socket.clone();
+        let generation = self.refresh.view_generation;
         Task::perform(
             async move {
-                let params = crate::rpc::params([("id", Value::String(id.clone()))]);
-                let result = crate::rpc::call(&socket, "sync.game_status", Some(params))
-                    .await
-                    .and_then(|value| {
-                        if value["id"].as_str() != Some(id.as_str()) {
-                            return Err("守护进程未返回当前游戏的同步状态".to_string());
-                        }
-                        Ok(parse_sync_game_row(&value))
-                    });
+                let result = load_detail_sync_row(&socket, &id).await;
                 (id, result)
             },
-            |(id, result)| Message::DetailSyncLoaded(id, result),
+            move |(id, result)| Message::DetailSyncLoaded(generation, id, result),
         )
     }
 
@@ -141,8 +143,10 @@ impl App {
                 Ok(()) => Task::none(),
                 Err(error) => self.set_error(format!("后台同步请求失败：{error}")),
             },
-            Message::DetailSyncLoaded(id, result) => {
-                if self.selected.as_deref() == Some(id.as_str()) {
+            Message::DetailSyncLoaded(generation, id, result) => {
+                if generation == self.refresh.view_generation
+                    && self.selected.as_deref() == Some(id.as_str())
+                {
                     self.detail_sync_row = Some(result);
                 }
                 Task::none()
@@ -190,8 +194,7 @@ mod tests {
         let (mut app, _) = App::new();
         app.daemon_connected = Some(true);
         app.background_auto_sync = Some(true);
-        app.sync_form.settings_dirty = true;
-        app.sync_form.bucket = "draft".into();
+        app.update(Message::SyncField(SyncField::Bucket, "draft".into()));
         let task = app.update(Message::BackgroundAutoSyncToggled(false));
         assert_eq!(task.into_effects().len(), 1);
         assert_eq!(app.background_auto_sync, Some(true));
@@ -210,6 +213,7 @@ mod tests {
             background_auto_sync: Some(true),
             background_sync: Default::default(),
             protocol_revision: Some(crate::rpc::PROTOCOL_REVISION),
+            ..Default::default()
         };
         app.update(Message::StatusLoaded(Ok(stale)));
         assert_eq!(app.background_auto_sync, Some(false));
@@ -218,7 +222,7 @@ mod tests {
                 .into_effects()
                 .is_empty()
         );
-        assert!(app.sync_form.settings_dirty);
+        assert!(app.sync_form.settings_dirty());
         assert_eq!(app.sync_form.bucket, "draft");
 
         app.games.push(crate::ui::test_support::ui_game());

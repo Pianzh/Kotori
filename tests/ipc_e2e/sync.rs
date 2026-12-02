@@ -444,6 +444,7 @@ fn every_sync_setting_can_actually_be_changed() {
     // `enable_fake_sync` 写下的值都不能撞上。
     let samples = [
         ("enabled", json!(true)),
+        ("background_auto_sync", json!(false)),
         ("engine", json!("kopia")),
         ("endpoint", json!("https://api001.backblazeb2.com")),
         ("bucket", json!("other-bucket")),
@@ -468,4 +469,78 @@ fn every_sync_setting_can_actually_be_changed() {
     for (key, _) in &samples {
         assert!(written.contains(key), "`{key}` 没写进 config：{written}");
     }
+
+    let response = fixture.rpc(
+        "sync.set_credential_storage",
+        json!({"credential_storage":"system"}),
+    );
+    assert_eq!(response["result"]["store"]["kind"], "system", "{response}");
+    let written = std::fs::read_to_string(fixture.dir.join("config.toml")).unwrap();
+    assert!(written.contains("credential_storage = \"system\""));
+}
+
+#[test]
+fn a_legacy_config_can_switch_to_plaintext_when_the_system_keyring_is_unavailable() {
+    let mut fixture = Fixture::new("legacy-no-keyring");
+    fixture.enable_fake_sync(false);
+    let path = fixture.dir.join("config.toml");
+    let config = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("credential_storage = \"plain-file\"\n", "");
+    std::fs::write(&path, config).unwrap();
+    let old_key = fixture.dir.join("secrets/b2-app-key");
+    let tool = fixture.dir.join("bin/secret-tool");
+    let tool_online = std::fs::read(&tool).unwrap();
+    std::fs::write(&old_key, "old-fake-key").unwrap();
+    std::fs::write(
+        &tool,
+        "#!/bin/sh\nprintf 'fake keyring unavailable\\n' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fixture.start();
+
+    let status = fixture.rpc("sync.status", json!({}));
+    assert_eq!(status["result"]["keyring"]["store"]["kind"], "system");
+    assert_eq!(status["result"]["keyring"]["can_start_empty"], true);
+    assert!(status["result"]["keyring"]["problem"].is_string());
+    let switch = fixture.rpc(
+        "sync.set_credential_storage",
+        json!({"credential_storage":"plain-file"}),
+    );
+    assert!(switch["error"].is_object(), "{switch}");
+    let switch = fixture.rpc(
+        "sync.set_credential_storage",
+        json!({"credential_storage":"plain-file", "start_empty": true}),
+    );
+    assert_eq!(switch["result"]["store"]["kind"], "plain-file", "{switch}");
+    assert!(switch["result"]["warning"].is_string());
+    assert_eq!(std::fs::read_to_string(&old_key).unwrap(), "old-fake-key");
+
+    let saved = fixture.rpc(
+        "sync.set_credentials",
+        json!({"key_id":"fake-id", "app_key":"fake-key"}),
+    );
+    assert_eq!(saved["result"]["stored"], true, "{saved}");
+    let plain = fixture.dir.join("credentials.json");
+    let permissions = std::fs::metadata(plain).unwrap().permissions();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(permissions.mode() & 0o777, 0o600);
+    assert!(
+        std::fs::read_to_string(path)
+            .unwrap()
+            .contains("credential_storage = \"plain-file\"")
+    );
+    fixture.rpc("daemon.shutdown", json!({}));
+    assert!(fixture.wait_for_exit(std::time::Duration::from_secs(10)));
+    // 模拟切回密钥环可用的桌面：已经确认的明文模式仍生效。
+    std::fs::write(tool, tool_online).unwrap();
+    fixture.start();
+    let status = fixture.rpc("sync.status", json!({}));
+    assert_eq!(status["result"]["keyring"]["store"]["kind"], "plain-file");
+    assert_eq!(
+        status["result"]["secrets"],
+        json!(["b2-key-id", "b2-app-key"])
+    );
+    assert!(!status.to_string().contains("fake-key"));
+    assert_eq!(std::fs::read_to_string(old_key).unwrap(), "old-fake-key");
 }

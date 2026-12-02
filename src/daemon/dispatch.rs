@@ -13,7 +13,7 @@ impl Daemon {
     pub(super) async fn handle_request(&self, raw: &str) -> Reply {
         let req: protocol::rpc::Request = match serde_json::from_str(raw) {
             Ok(req) => req,
-            Err(e) => return rpc_err(Value::Null, -32700, format!("parse error: {e}")),
+            Err(_) => return rpc_err(Value::Null, -32700, "parse error: JSON-RPC 请求格式无效"),
         };
         if req.jsonrpc != "2.0" {
             return rpc_err(
@@ -46,6 +46,7 @@ impl Daemon {
                 | "game.launch"
                 | "sync.set_settings"
                 | "sync.set_credentials"
+                | "sync.set_credential_storage"
                 | "sync.set_kopia_password"
                 | "sync.unlock"
                 | "sync.set_master_password"
@@ -74,6 +75,7 @@ impl Daemon {
                 | "config.set_source"
                 | "sync.set_settings"
                 | "sync.set_credentials"
+                | "sync.set_credential_storage"
                 | "sync.set_kopia_password"
                 | "sync.unlock"
                 | "sync.set_master_password"
@@ -94,8 +96,8 @@ impl Daemon {
                         method,
                         "sync.background_start"
                             | "sync.background_focus"
-                            | "sync.status"
                             | "sync.game_status"
+                            | "sync.cloud_cache"
                             | "sync.snapshot"
                     ))) {
             Some(self.background_sync.target.read().await)
@@ -110,6 +112,7 @@ impl Daemon {
         let id = req.id.clone();
         let reply = match method {
             "daemon.status" => respond(id, self.rpc_status().await),
+            "daemon.log" => respond(id, self.rpc_daemon_log().await),
             "daemon.shutdown" => {
                 self.background_sync.stop();
                 Reply {
@@ -132,6 +135,13 @@ impl Daemon {
             "process.list" => respond(id, self.rpc_process_list().await),
             "wine.status" => respond(id, self.rpc_wine_status().await),
             "env.report" => respond(id, self.rpc_env_report().await),
+            #[cfg(unix)]
+            "gamescope.status" => respond(id, self.rpc_gamescope_status().await),
+            #[cfg(unix)]
+            "gamescope.set_path" => match req.params.as_ref().and_then(|p| p.get("path")) {
+                Some(path) => respond(id, self.rpc_set_gamescope_path(path).await),
+                None => rpc_err(id, -32602, "缺少参数: path".to_string()),
+            },
             "wine.set_prefix" => {
                 let value = match req.params.as_ref().and_then(|p| p.get("prefix")) {
                     Some(v) => v.clone(),
@@ -200,6 +210,10 @@ impl Daemon {
                         .unwrap_or(false);
                     respond(id, self.rpc_game_launch(game_id, selfcheck).await)
                 }
+                Err(e) => rpc_err(id, -32602, e),
+            },
+            "game.launch_log" => match param_str(&req.params, "id") {
+                Ok(game_id) => respond(id, self.rpc_game_launch_log(game_id).await),
                 Err(e) => rpc_err(id, -32602, e),
             },
             "game.wait" => match param_str(&req.params, "session_id") {
@@ -279,7 +293,7 @@ impl Daemon {
                     req.params.clone().unwrap_or_default(),
                 )) {
                     Ok(credentials) => respond(id, self.rpc_sync_set_credentials(credentials)),
-                    Err(e) => rpc_err(id, -32602, format!("参数无效: {e}")),
+                    Err(_) => rpc_err(id, -32602, "B2 凭据参数无效"),
                 }
             }
             "sync.set_kopia_password" => {
@@ -287,7 +301,15 @@ impl Daemon {
                     req.params.clone().unwrap_or_default(),
                 )) {
                     Ok(password) => respond(id, self.rpc_sync_set_kopia_password(password)),
-                    Err(e) => rpc_err(id, -32602, format!("参数无效: {e}")),
+                    Err(_) => rpc_err(id, -32602, "仓库密码参数无效"),
+                }
+            }
+            "sync.set_credential_storage" => {
+                match serde_json::from_value::<sync_rpc::CredentialStorageRequest>(Value::Object(
+                    req.params.clone().unwrap_or_default(),
+                )) {
+                    Ok(storage) => respond(id, self.rpc_sync_set_credential_storage(storage).await),
+                    Err(_) => rpc_err(id, -32602, "凭据存放方式参数无效"),
                 }
             }
             "sync.unlock" => {
@@ -295,18 +317,20 @@ impl Daemon {
                     req.params.clone().unwrap_or_default(),
                 )) {
                     Ok(password) => respond(id, self.rpc_sync_unlock(password)),
-                    Err(e) => rpc_err(id, -32602, format!("参数无效: {e}")),
+                    Err(_) => rpc_err(id, -32602, "主密码参数无效"),
                 }
             }
             "sync.set_master_password" => {
                 match serde_json::from_value::<sync_rpc::Password>(Value::Object(
                     req.params.clone().unwrap_or_default(),
                 )) {
-                    Ok(password) => respond(id, self.rpc_sync_set_master_password(password)),
-                    Err(e) => rpc_err(id, -32602, format!("参数无效: {e}")),
+                    Ok(password) => respond(id, self.rpc_sync_set_master_password(password).await),
+                    Err(_) => rpc_err(id, -32602, "主密码参数无效"),
                 }
             }
-            "sync.clear_master_password" => respond(id, self.rpc_sync_clear_master_password()),
+            "sync.clear_master_password" => {
+                respond(id, self.rpc_sync_clear_master_password().await)
+            }
             "sync.lock" => respond(id, self.rpc_sync_lock()),
             "sync.test" => respond(id, self.rpc_sync_test().await),
             "sync.now" => {
@@ -326,6 +350,7 @@ impl Daemon {
             // 云端现在有哪些游戏：读**本机缓存**（一个桶一份的索引），不读身份卡。
             // `refresh: true` 强制联网；浏览已有缓存时不发请求。
             "sync.cloud_list" => respond(id, self.rpc_sync_cloud_list(refresh_cloud_list).await),
+            "sync.cloud_cache" => rpc_ok(id, self.rpc_sync_cloud_cache().await),
             // 云端某一款的版本：参数是**云端落点**（`sync.cloud_games` 给的 id），不是
             // 本机 id —— 云端有而本机没有的游戏也要能列出它的版本。
             "sync.cloud_versions" => match param_str(&req.params, "key") {
@@ -437,6 +462,23 @@ impl Daemon {
                 self.clear_launch_sync_for_target_change();
             }
             self.background_sync.update_policy(&policy);
+        }
+        if matches!(
+            method,
+            "sync.set_credentials"
+                | "sync.set_kopia_password"
+                | "sync.unlock"
+                | "sync.set_credential_storage"
+                | "sync.set_master_password"
+                | "sync.clear_master_password"
+                | "sync.lock"
+                | "sync.allow_upload"
+        ) && serde_json::from_str::<Value>(&reply.body)
+            .is_ok_and(|body| body.get("result").is_some())
+        {
+            self.sync
+                .ui_revision
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         reply
     }

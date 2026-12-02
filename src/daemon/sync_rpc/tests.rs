@@ -294,13 +294,17 @@ async fn settings_are_validated_before_they_are_stored() {
     let value = call(
         &daemon,
         "sync.set_settings",
-        r#"{"enabled":false,"endpoint":""}"#,
+        r#"{"enabled":false,"endpoint":"","bucket":""}"#,
     )
     .await;
     assert_eq!(value["result"]["settings"]["enabled"], false);
     assert_eq!(value["result"]["settings"]["endpoint"], "");
     let value = call(&daemon, "sync.set_settings", r#"{"enabled":true}"#).await;
     assert_eq!(value["result"]["settings"]["enabled"], true);
+    assert_eq!(
+        value["result"]["settings"]["bucket"],
+        crate::config::DEFAULT_SYNC_BUCKET
+    );
 
     // A good patch is stored, and persisted.
     let value = call(

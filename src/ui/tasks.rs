@@ -12,14 +12,6 @@ mod sync;
 
 pub(super) use sync::*;
 
-/// Look at the library **without** starting anything.
-///
-/// This is what the periodic refresh uses once the user has stopped the service
-/// by hand: a 刷新 must not quietly undo the thing they just asked for.
-pub(super) async fn load_without_booting() -> Result<Vec<UiGame>, String> {
-    load_games_from(&crate::config::socket_path()).await
-}
-
 pub(super) async fn load_games_from(socket: &Path) -> Result<Vec<UiGame>, String> {
     let value = crate::rpc::call(socket, "game.list", None).await?;
     parse_games(&value)
@@ -93,8 +85,8 @@ pub(super) async fn load_wine_status() -> Result<WineStatus, String> {
 ///
 /// 只在设置页被打开和用户点「重新检查」时问 —— 那一步会真去跑几个 `--version`、
 /// 建一次 portal 代理、问一次密钥环,不能跟着每 3 秒的状态轮询一起跑。
-pub(super) async fn load_environment() -> Result<Environment, String> {
-    let value = crate::rpc::call(&crate::config::socket_path(), "env.report", None).await?;
+pub(super) async fn load_environment(socket: &Path) -> Result<Environment, String> {
+    let value = crate::rpc::call(socket, "env.report", None).await?;
     Ok(parse_environment(&value))
 }
 
@@ -110,6 +102,17 @@ pub(crate) struct DaemonStatus {
     pub(super) background_auto_sync: Option<bool>,
     pub(super) background_sync: BackgroundSyncStatus,
     pub(super) protocol_revision: Option<u64>,
+    pub(super) ui_revisions: Option<UiRevisions>,
+    pub(super) wine_prefix: Option<Option<String>>,
+    pub(super) gamescope_path: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub(super) struct UiRevisions {
+    pub(super) instance: String,
+    pub(super) config: u64,
+    pub(super) sync: u64,
+    pub(super) index: u64,
 }
 
 /// Live sessions and the config location, keyed by game id.
@@ -163,6 +166,13 @@ pub(super) async fn load_status(socket: &Path) -> Result<DaemonStatus, String> {
         background_sync: serde_json::from_value(value["background_sync"].clone())
             .unwrap_or_default(),
         protocol_revision: value["protocol_revision"].as_u64(),
+        ui_revisions: serde_json::from_value(value["ui_revisions"].clone()).ok(),
+        wine_prefix: value
+            .get("wine_prefix")
+            .map(|prefix| prefix.as_str().map(str::to_string)),
+        gamescope_path: value
+            .get("gamescope_path")
+            .map(|path| path.as_str().map(str::to_string)),
     })
 }
 

@@ -15,6 +15,22 @@
 use super::super::*;
 
 impl App {
+    pub(super) fn apply_cached_cloud(&mut self, reply: CloudListReply) {
+        self.cloud.msg = Some(if reply.cached_at.is_empty() {
+            "当前目标暂无本机云端清单。点「刷新」从云端读取。".into()
+        } else {
+            cloud_summary(&reply)
+        });
+        self.cloud.ok = true;
+        self.cloud.indexed = reply.indexed;
+        self.cloud.rows = reply.rows;
+        self.cloud.loaded_once |= !reply.cached_at.is_empty();
+        if self.cloud.open.is_some() && self.cloud.opened().is_none() {
+            self.cloud.back();
+            self.cloud_version.closed();
+        }
+    }
+
     /// 切到「云端存档」时该做什么：**第一次进来**读一次索引（一次读，便宜）。
     ///
     /// 只读一次：之后的刷新由用户自己按 —— 读云端这件事不该跟着切页面反复发生。

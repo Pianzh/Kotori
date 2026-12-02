@@ -63,6 +63,10 @@ impl Daemon {
         let cached = CachedIndex::new(signature, index);
         if let Err(error) = index_cache::write_at(&crate::config::data_dir(), &cached) {
             tracing::warn!("云端索引缓存没写成（不影响别的）: {error}");
+        } else {
+            self.ui_revisions
+                .index
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         cached
     }
@@ -292,6 +296,27 @@ impl Daemon {
         refresh: bool,
     ) -> Result<Value, String> {
         let view = self.cloud_index_view(refresh).await?;
+        Ok(self.cloud_list_json(view).await)
+    }
+
+    pub(in crate::daemon) async fn rpc_sync_cloud_cache(&self) -> Value {
+        let settings = self.config.read().await.sync.clone();
+        let signature = crate::sync::signature::of(&settings);
+        let cached = signature.as_deref().and_then(|key| self.cached_index(key));
+        let refresh_error = signature.as_deref().and_then(|key| self.refresh_error(key));
+        let (index, cached_at) = cached
+            .map(|cached| (cached.index, cached.cached_at))
+            .unwrap_or_default();
+        self.cloud_list_json(IndexView {
+            index,
+            cached_at,
+            from_cache: true,
+            refresh_error,
+        })
+        .await
+    }
+
+    async fn cloud_list_json(&self, view: IndexView) -> Value {
         let index = view.index;
 
         // 本机这一侧：哪个身份被哪一条档案认了（本地查表，不碰网络）。
@@ -302,7 +327,7 @@ impl Daemon {
 
         let indexed = index.is_some();
         let games: Vec<Value> = index
-            .unwrap_or_else(CloudIndex::new)
+            .unwrap_or_default()
             .games
             .iter()
             // 词条被删掉的整条跳过（见 `IndexGame::gone`）：不跳的话，删完那一款会以
@@ -315,12 +340,12 @@ impl Daemon {
             })
             .collect();
 
-        Ok(json!({
+        json!({
             "indexed": indexed,
             "from_cache": view.from_cache,
             "cached_at": view.cached_at,
             "refresh_error": view.refresh_error,
             "games": games,
-        }))
+        })
     }
 }

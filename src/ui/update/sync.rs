@@ -22,6 +22,16 @@ impl App {
             return self.update_sync_credentials(message);
         }
         match message {
+            Message::SyncStatusRead(request, activity, result) => {
+                if self
+                    .refresh
+                    .finish_sync_read(request, activity, self.activity_generation)
+                    && !self.sync_form.busy
+                {
+                    return self.update_sync(Message::SyncStatusLoaded(result));
+                }
+                Task::none()
+            }
             Message::SyncStatusLoaded(result) => match *result {
                 Ok(status) => {
                     if let Some(id) = self.selected.as_deref()
@@ -40,14 +50,9 @@ impl App {
                 }
             },
             Message::SyncToggleEnabled(value) => {
-                // **点下去就生效**（用户 2026-09-28 报的"开关前后端不对应"）：它是布尔开关，
-                // 没有"打字中间态"，与旁边那两颗引擎按钮同一种东西 —— 而从前这里只改
-                // `form.enabled` 再 `Task::none()`，于是界面显示"已启用"而后端还是 `false`
-                // （退出游戏自然不上传）；`settings_dirty` 一置起还会让 `form.apply()` 跳过
-                // **所有**字段，界面就冻结在用户点的那一份上，连"未保存"都不说。
-                //
-                // 只提交 `enabled` 一个字段：用户手上那些还没保存的编辑（bucket、prefix…）
-                // 一个字都不会被带上去，`settings_dirty` 也**不动**（与换引擎那条一致）。
+                if self.sync_form.busy {
+                    return Task::none();
+                }
                 self.sync_form.enabled = value;
                 self.sync_form.busy = true;
                 self.sync_form.msg = None;
@@ -71,10 +76,6 @@ impl App {
                     Err(error) => {
                         self.sync_form.msg =
                             Some(FormMsg::error(format!("改云同步总开关失败: {error}")));
-                        // 没写进去就别让界面继续装着改过了：清掉 dirty，好让下面这次刷新把
-                        // 配置里那个真正的值拉回来（与 `SyncEngineSaved` 同一条规矩）。而且
-                        // **挂横幅** —— 这颗开关是最容易"以为生效了"的那一个。
-                        self.sync_form.settings_dirty = false;
                         let message = format!("改「启用云同步」失败: {error}");
                         return Task::batch([self.set_error(message), self.reload_sync()]);
                     }
@@ -82,37 +83,13 @@ impl App {
                 self.reload_sync()
             }
             Message::SyncField(field, value) => {
-                let form = &mut self.sync_form;
-                match field {
-                    SyncField::Endpoint => form.endpoint = value,
-                    SyncField::Bucket => form.bucket = value,
-                    SyncField::Prefix => form.prefix = value,
-                    SyncField::KeepVersions => form.keep_versions = value,
-                    SyncField::KeyId => form.key_id = value,
-                    SyncField::AppKey => form.app_key = value,
-                    SyncField::RcloneBinary => form.rclone_binary = value,
-                    SyncField::KopiaBinary => form.kopia_binary = value,
-                }
-                if matches!(
-                    field,
-                    SyncField::Endpoint
-                        | SyncField::Bucket
-                        | SyncField::Prefix
-                        | SyncField::KeepVersions
-                        | SyncField::RcloneBinary
-                        | SyncField::KopiaBinary
-                ) {
-                    form.settings_dirty = true;
-                }
+                self.sync_form.edit(field, value);
                 Task::none()
             }
             Message::SyncEngineSelected(engine) => {
-                // **点下去就生效**：引擎是二选一的开关，不该还要用户再去找一个「保存设置」
-                // ——从前就是那样，界面上按钮立刻变成「kopia √」，而 config 里一个字节都
-                // 没动，重开 GUI 就又回到 rclone（用户 2026-09-16 报的就是这个）。
-                //
-                // 只提交 engine 一个字段：用户手上那些还没保存的编辑（bucket、prefix…）
-                // 一个字都不会被带上去，`settings_dirty` 在这里也**不动**。
+                if self.sync_form.busy {
+                    return Task::none();
+                }
                 self.sync_form.engine = engine.clone();
                 self.sync_form.busy = true;
                 self.sync_form.msg = None;
@@ -135,9 +112,6 @@ impl App {
                     Err(error) => {
                         self.sync_form.msg =
                             Some(FormMsg::error(format!("切换同步方式失败: {error}")));
-                        // 没写进去就别让界面继续装着已经换了：清掉 dirty，好让下面这次
-                        // 刷新把配置里那个真正的值拉回来。
-                        self.sync_form.settings_dirty = false;
                     }
                 }
                 self.reload_sync()
@@ -178,15 +152,16 @@ impl App {
                 self.reload_sync()
             }
             Message::SyncSaveSettings => {
-                let form = self.sync_form.clone();
-                // 非法输入就地拦下:以前 `patch()` 用 `unwrap_or(0)` 把 "abc" 变成 0,而 0
-                // 的语义是**永不删版本** —— 与用户想限制保留份数的意图正好相反,界面却报
-                // "已保存"。
-                let patch = match form.patch() {
+                if self.sync_form.busy {
+                    return Task::none();
+                }
+                let patch = match self.sync_form.begin_settings_save() {
+                    Ok(patch) if patch.is_empty() => {
+                        self.sync_form.msg = Some(FormMsg::ok("没有未保存的设置"));
+                        return Task::none();
+                    }
                     Ok(patch) => patch,
                     Err(error) => {
-                        // ⚠ 这是"没存下去"，从前的字符串判据（`contains("失败")`）看不出
-                        //    来，会把它显示成绿色。
                         self.sync_form.msg = Some(FormMsg::error(error));
                         return Task::none();
                     }
@@ -202,21 +177,11 @@ impl App {
             }
             Message::SyncSettingsSaved(result) => {
                 self.sync_form.busy = false;
-                match &result {
-                    Ok(true) => {
-                        self.sync_form.msg =
-                            Some(FormMsg::ok(engine_switched_note(&self.sync_form.engine)));
-                    }
-                    Ok(false) => self.sync_form.msg = Some(FormMsg::ok("已保存")),
-                    Err(e) => {
-                        self.sync_form.msg = Some(FormMsg::error(format!("保存失败: {e}")));
-                    }
-                }
-                if result.is_ok() {
-                    // The daemon now holds exactly what the form holds, so a
-                    // later status reply may refill the form again.
-                    self.sync_form.settings_dirty = false;
-                }
+                self.sync_form.finish_settings_save(result.is_ok());
+                self.sync_form.msg = Some(match result {
+                    Ok(()) => FormMsg::ok("已保存"),
+                    Err(error) => FormMsg::error(format!("保存失败: {error}")),
+                });
                 self.reload_sync()
             }
             Message::SyncSaveCredentials => {

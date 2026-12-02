@@ -231,6 +231,7 @@ fn a_late_wine_status_reply_does_not_clobber_a_typed_prefix() {
     assert_eq!(app.wine_prefix_input, "/prefixes/mine");
 
     // Once saved, the daemon's answer may fill the field again.
+    assert_eq!(app.update(Message::SaveWinePrefix).into_effects().len(), 1);
     let _ = app.update(Message::WinePrefixSaved(Ok(())));
     let _ = app.update(Message::WineStatusLoaded(Ok(WineStatus {
         configured: Some("/prefixes/mine".into()),
@@ -243,10 +244,26 @@ fn a_late_wine_status_reply_does_not_clobber_a_typed_prefix() {
 }
 
 #[test]
+fn a_wine_save_reply_preserves_edits_made_after_saving() {
+    let (mut app, _) = App::new();
+    app.update(Message::WinePrefixChanged("/prefixes/saved".into()));
+    assert_eq!(app.update(Message::SaveWinePrefix).into_effects().len(), 1);
+    app.update(Message::WinePrefixChanged(String::new()));
+    app.update(Message::WinePrefixSaved(Ok(())));
+    app.update(Message::WineStatusLoaded(Ok(WineStatus {
+        configured: Some("/prefixes/saved".into()),
+        ..Default::default()
+    })));
+    assert!(app.wine_prefix_input.is_empty());
+    assert!(app.wine_prefix_dirty);
+}
+
+#[test]
 fn deleting_a_credential_takes_effect_at_once_and_says_so() {
     let (mut app, _task) = App::new();
-    app.sync_form
-        .apply(&sync_status_fixture(), &sync_payload()["settings"]);
+    let _ = app.update(Message::SyncStatusLoaded(Box::new(Ok(
+        sync_status_fixture(),
+    ))));
     let _ = app.update(Message::SyncField(SyncField::KeyId, "0046b5".into()));
     let _ = app.update(Message::SyncField(SyncField::AppKey, "K004".into()));
 
@@ -306,10 +323,10 @@ fn the_save_message_names_the_store_that_actually_holds_the_credentials() {
     assert!(sealed.contains("主密码凭据文件"), "{sealed}");
     assert!(!sealed.contains("磁盘上没有明文"), "{sealed}");
 
-    // 还没读到状态时也别说谎:默认那级是系统密钥环,但名字来自同一处。
+    // 还没读到状态时使用新配置的默认值。
     let (mut fresh, _task) = App::new();
     assert!(fresh.sync_status.is_none());
-    assert_eq!(fresh.credential_store(), CredentialStore::System);
+    assert_eq!(fresh.credential_store(), CredentialStore::Plain);
     let _ = fresh.update(Message::SyncCredentialsSaved(Ok(())));
     assert!(
         fresh
@@ -317,7 +334,7 @@ fn the_save_message_names_the_store_that_actually_holds_the_credentials() {
             .msg
             .as_deref()
             .unwrap_or_default()
-            .contains("系统密钥环")
+            .contains("明文凭据文件")
     );
 }
 
@@ -383,14 +400,11 @@ fn deleting_the_master_file_needs_the_confirmation_it_asked_for() {
     assert!(!app.sync_form.confirm_master_delete, "确认后要收起确认条");
     assert!(app.sync_form.busy);
 
-    let _ = app.update(Message::SyncMasterDeleted(Ok(())));
+    let _ = app.update(Message::SyncMasterDeleted(Ok(None)));
     assert!(!app.sync_form.busy);
+    let message = app.sync_form.msg.as_deref().unwrap_or_default();
     assert!(
-        app.sync_form
-            .msg
-            .as_deref()
-            .unwrap_or_default()
-            .contains("凭据一起消失"),
+        message.contains("切换到明文文件") && message.contains("凭据一起消失"),
         "要说清后果:{:?}",
         app.sync_form.msg
     );

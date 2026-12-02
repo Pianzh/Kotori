@@ -89,8 +89,16 @@ pub(super) fn with_ui<T>(f: impl FnOnce(&mut Ui) -> T) -> T {
 /// Feed one message to the loop, show the result, then start its effects.
 pub(super) fn dispatch(message: Message) {
     let task = with_ui(|ui| {
+        let previously_selected = ui.app.selected.is_some();
+        let seed = ui.app.refresh.detail_seed;
         let task = ui.app.update(message);
+        if previously_selected && ui.app.selected.is_none() {
+            ui.window.set_game_open(false);
+        }
         render(ui);
+        if ui.app.refresh.detail_seed != seed {
+            ui.reseed_detail();
+        }
         task
     });
     spawn(task);

@@ -13,6 +13,7 @@ mod banner;
 mod cloud;
 mod picker;
 mod profile;
+pub(super) mod refresh;
 // 「启动 / 停止」那一族住在 `run.rs`;`pub(in crate::ui)` 只为单元测试叫得到它。
 pub(in crate::ui) mod run;
 mod settings;
@@ -38,6 +39,7 @@ impl App {
 
         match message {
             Message::TabChanged(tab) => {
+                self.refresh.leave_detail();
                 self.tab = tab;
                 self.selected = None;
                 self.draft = None;
@@ -57,27 +59,16 @@ impl App {
             | Message::ProcessQueryChanged(..)
             | Message::ProcessPicked(..)
             | Message::ProcessPickerClose) => self.update_picker(m),
-            Message::Refresh => {
-                self.error = None;
-                self.loading = true;
-                // 后台服务是用户自己停的:刷新只看看它在不在,不许顺手把它拉起来。
-                if self.daemon_paused || self.daemon_startup == daemon_startup::StartupState::Ready
-                {
-                    self.activity(
-                        "重新载入游戏库",
-                        async { load_without_booting().await },
-                        Message::GamesLoaded,
-                    )
-                } else {
-                    self.begin_daemon_startup()
-                }
-            }
+            Message::Refresh => self.refresh_clicked(),
+            Message::RefreshStatusLoaded(result) => self.manual_status_loaded(result),
+            Message::LibraryRead(generation, result) => self.library_read(generation, result),
+            Message::VisibleRead(read) => self.visible_read(*read),
             Message::DaemonStartupFinished(result) => self.daemon_startup_finished(result),
             Message::GamesLoaded(Ok(games)) => {
                 let first_connection = self.daemon_startup == daemon_startup::StartupState::Ready
                     && !self.background_start_sent
                     && !self.daemon_paused;
-                self.games = games;
+                self.apply_library(games);
                 self.loading = false;
                 if self.daemon_paused {
                     return Task::none();
@@ -203,6 +194,7 @@ impl App {
                     Task::none()
                 };
                 if let Some(g) = self.games.iter().find(|g| g.id == id) {
+                    self.refresh.leave_detail();
                     self.selected = Some(g.id.clone());
                     self.saved_msg = None;
                     self.confirm_delete = false;
@@ -215,11 +207,10 @@ impl App {
                     // Seed the form from the *stored* profile. Anything else
                     // means a plain "open + save" silently rewrites settings.
                     self.draft = Some(Draft::from_game(g));
+                    self.refresh.auto_baseline = self.draft.clone();
                     self.detail_sync_row = None;
                     // 同一款重新进入时读当前缓存，避免沿用上一轮留下的三方横幅。
-                    if !self.sync_banner.loading {
-                        self.sync_banner = SyncBanner::default();
-                    }
+                    self.sync_banner = SyncBanner::default();
                     let banner = self.banner_requested(&id);
                     let row = self.load_detail_sync(id.clone());
                     return Task::batch([flush, banner, row, self.focus_background_sync(id)]);
@@ -239,6 +230,7 @@ impl App {
                 };
                 self.selected = None;
                 self.draft = None;
+                self.refresh.leave_detail();
                 self.saved_msg = None;
                 self.confirm_delete = false;
                 self.confirm_stop = false;
@@ -287,13 +279,10 @@ impl App {
                 Ok(()) => {
                     self.selected = None;
                     self.draft = None;
+                    self.refresh.leave_detail();
                     self.versions.closed();
                     self.error = None;
-                    self.activity(
-                        "重新载入游戏库",
-                        async { load_without_booting().await },
-                        Message::GamesLoaded,
-                    )
+                    self.read_library(true)
                 }
                 Err(e) => self.set_error(e),
             },
@@ -323,6 +312,7 @@ impl App {
             // ── 云同步（处理在 `update::update_sync`） ──
             m if background_sync::handles(&m) => self.update_background_sync(m),
             m @ (Message::SyncStatusLoaded(..)
+            | Message::SyncStatusRead(..)
             | Message::SyncToggleEnabled(..)
             | Message::SyncToggleEnabledSaved(..)
             | Message::SyncField(..)
@@ -350,6 +340,10 @@ impl App {
             | Message::SyncUnlocked(..)
             | Message::SyncSetMasterPassword
             | Message::SyncMasterSaved(..)
+            | Message::SyncStorageRequested(..)
+            | Message::SyncStorageCancelled
+            | Message::SyncStorageConfirmed
+            | Message::SyncStorageSaved(..)
             | Message::SyncLockCredentials
             | Message::SyncCredentialsLocked(..)
             | Message::SyncMasterDeleteRequested
@@ -364,6 +358,7 @@ impl App {
             // 看到的三方状态"，只读的那半与要用户拍板的那半。
             m @ (Message::SyncSnapshotRequested(..)
             | Message::SyncSnapshotLoaded(..)
+            | Message::SyncSnapshotRead(..)
             | Message::SyncConflictResolve(..)
             | Message::SyncConflictAllowed(..)
             | Message::SyncRestoreRequested(..)
@@ -462,8 +457,11 @@ impl App {
                 self.pending_save = None;
                 self.saving = false;
                 self.service_busy = false;
+                self.gamescope.busy = false;
                 self.sync_form.busy = false;
+                self.sync_form.finish_settings_save(false);
                 self.background_setting_pending = false;
+                self.refresh.clear_pending();
                 if self.daemon_startup == daemon_startup::StartupState::Checking {
                     self.daemon_startup = daemon_startup::StartupState::Failed;
                 }

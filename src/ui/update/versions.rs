@@ -129,9 +129,7 @@ impl App {
                 self.versions.deleted(result);
                 // 删完顺手把状态重读一次：身份那行摘要（"N 版"）是从 `sync.status` 来的，
                 // 不重读就会在刚删空的列表下面挂着旧数字。
-                Task::perform(async { load_sync_status().await }, |result| {
-                    Message::SyncStatusLoaded(Box::new(result))
-                })
+                self.reload_sync()
             }
             other => unreachable!("update_versions 收到了不该由它处理的消息: {other:?}"),
         }

@@ -176,6 +176,23 @@ fn the_identity_row_opens_the_versions_page_but_its_button_still_wins() {
         (left, (top + bottom) / 2.0, center(&button))
     };
 
+    if !IS_WINDOWS {
+        let logs = window.global::<LogBoard>();
+        logs.invoke_open_wine("demo".into());
+        assert_eq!(logs.get_mode(), 1);
+        assert!(
+            i_slint_backend_testing::ElementHandle::find_by_element_type_name(
+                &window,
+                "IdentityRow"
+            )
+            .next()
+            .is_none(),
+            "日志覆盖时底层身份条应不可见"
+        );
+        logs.invoke_close();
+        assert_eq!(logs.get_mode(), 0);
+    }
+
     // ① 点条上的空白：整条可点这条要成立，而且要认住是哪一款。
     let (left, middle, _) = geometry(&window);
     click(&window, LogicalPosition::new(left + 40.0, middle));

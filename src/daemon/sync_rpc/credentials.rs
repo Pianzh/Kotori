@@ -1,149 +1,199 @@
-//! 凭据存储本身的那几个 RPC：解锁 / 锁定 / 设主密码 / 删掉主密码文件。
-//!
-//! 与 `actions.rs` 分开：那边是"把存档搬来搬去"，这边是"凭据放在哪、能不能打开"，
-//! 两者的失败方式完全不同（一个是网络，一个是密码）。
+//! 凭据存放方式、迁移及主密码 RPC。切换受 dispatch 的目标写锁保护。
 
 use serde_json::{Value, json};
 
-use super::{Daemon, Password};
-use crate::secrets::{EncryptedFile, Keyring, SecretKey, plain::PlainFile};
+use super::{CredentialStorage, Daemon, Password};
+use crate::secrets::{EncryptedFile, Keyring, SecretError, SecretKey};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::daemon) struct CredentialStorageRequest {
+    #[serde(rename = "credential_storage")]
+    storage: CredentialStorage,
+    #[serde(default)]
+    start_empty: bool,
+}
 
 impl Daemon {
-    /// Unlock the master-password file with the password the user just typed.
+    async fn persist_credential_storage(&self, storage: CredentialStorage) -> Result<(), String> {
+        self.mutate_config(|config| {
+            config.sync.credential_storage = Some(storage);
+            Ok(Value::Null)
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub(in crate::daemon) async fn rpc_sync_set_credential_storage(
+        &self,
+        request: CredentialStorageRequest,
+    ) -> Result<Value, String> {
+        use CredentialStorage::*;
+        let current = self.sync.keyring();
+        let configured = self.config.read().await.sync.credential_storage;
+        let storage = request.storage;
+        if storage == EncryptedFile {
+            return Err("请使用设置主密码来启用加密凭据文件".into());
+        }
+        if storage == System && self.is_portable_source().await {
+            return Err("便携配置只能使用凭据文件".into());
+        }
+        if current.storage() == Some(storage) {
+            current.all_entries().map_err(|e| e.to_string())?;
+            if configured != Some(storage) {
+                self.persist_credential_storage(storage).await?;
+            }
+            return Ok(json!({ "store": current.kind(), "warning": null }));
+        }
+
+        let from_system = current.storage() == Some(System);
+        let entries = if request.start_empty {
+            if !from_system || storage != PlainFile {
+                return Err("仅支持从系统密钥环直接改用空白明文文件".into());
+            }
+            // 用户确认了只切换、不迁移。即使密钥环刚恢复，也不要读写旧库。
+            Vec::new()
+        } else {
+            let entries = current
+                .all_entries()
+                .map_err(|error| format!("无法读取原凭据，存放方式未更改：{error}"))?;
+            if from_system && entries.is_empty() {
+                return Err("当前桌面的系统密钥环为空。请在原来的桌面会话确认凭据后再迁移，或明确选择改用空白明文文件".into());
+            }
+            entries
+        };
+        let target = match storage {
+            PlainFile => Keyring::plain_file(self.sync.plain_path()),
+            System => Keyring::system().map_err(|e| e.to_string())?,
+            EncryptedFile => unreachable!(),
+        };
+        if storage == System && entries.is_empty() {
+            target.verify_system_writable().map_err(|e| e.to_string())?;
+        }
+        if !request.start_empty
+            && configured.is_none()
+            && let Some(previous) = current.storage()
+        {
+            // 先固定老配置的有效后端。中途退出后重启不能因看见新副本而改选。
+            self.persist_credential_storage(previous).await?;
+        }
+        target
+            .import_entries(&entries)
+            .map_err(|e| format!("迁移未完成，原存放方式保留：{e}"))?;
+        self.persist_credential_storage(storage)
+            .await
+            .map_err(|error| format!("{error}；存放方式未更改，已写好的目标副本保留以便重试"))?;
+        self.sync.adopt(target.clone());
+        let warning = if request.start_empty {
+            crate::sync::engine::forget_connection();
+            Some(
+                "已启用空白明文文件，请重新输入凭据。旧密钥环未改动，如需找回旧凭据可回到原桌面。"
+                    .into(),
+            )
+        } else {
+            cleanup_warning(&current, &entries)
+        };
+        Ok(json!({ "store": target.kind(), "warning": warning }))
+    }
+
     pub(in crate::daemon) fn rpc_sync_unlock(&self, password: Password) -> Result<Value, String> {
         let keyring = self.sync.keyring();
         let Some(file) = keyring.encrypted_store() else {
-            // 如实报现在用的是哪一级:说"存在系统密钥环"在只跑内存的机器上是假话。
             return Err(format!(
                 "当前不需要解锁（凭据存在{}里）",
                 keyring.describe()
             ));
         };
         file.unlock(&password.password).map_err(|e| e.to_string())?;
-        tracing::info!("凭据文件已解锁");
         Ok(json!({ "unlocked": true, "store": keyring.kind() }))
     }
 
-    /// Move whatever credentials we have into a master-password file.
-    ///
-    /// This is the escape hatch for machines with no OS keyring: without it,
-    /// every restart would ask for the B2 keys again, which is exactly what
-    /// makes unattended sync impossible on those systems.
-    ///
-    /// ⚠ 两条"绝不"（B1 / B2）：
-    ///   * **读不出来的凭据绝不当成"没存过"** —— 锁着的时候重设主密码，从前会把
-    ///     `Err(Locked)` 和 `Ok(None)` 一起 `filter_map` 掉，于是 `create`（覆盖写）
-    ///     把用户的凭据**换成一个空文件**，界面还报"已加密保存"；
-    ///   * **明文文件搬完之后必须删掉**，而且要**先回读确认**每一条都进了加密文件。
-    pub(in crate::daemon) fn rpc_sync_set_master_password(
+    pub(in crate::daemon) async fn rpc_sync_set_master_password(
         &self,
         password: Password,
     ) -> Result<Value, String> {
-        let path = self.sync.secrets_path();
-        let existing = EncryptedFile::new(&path);
-        if existing.exists() && !password.force {
-            return Err(
-                "已经有一个主密码凭据文件了；重设主密码会重新加密它（旧密码立即失效），确认请再点一次"
-                    .to_string(),
-            );
-        }
-
         let current = self.sync.keyring();
-        let mut entries: Vec<(SecretKey, String)> = Vec::new();
-        for key in SecretKey::ALL {
-            match current.get(key) {
-                Ok(Some(value)) => entries.push((key, value)),
-                // 没存过是正常状态（比如只设了 kopia 密码）。
-                Ok(None) => {}
-                // 读不出来 = **不知道里面有什么**，绝不能当成"没有"。
-                Err(error) => {
-                    return Err(format!(
-                        "有凭据现在读不出来（{error}）—— 先用当前主密码解锁再重设；\
-                         这一次一个字节都没写"
-                    ));
-                }
-            }
+        let path = self.sync.secrets_path();
+        let file = EncryptedFile::new(&path);
+        let rotating = current.encrypted_store().is_some();
+        let exists = path
+            .try_exists()
+            .map_err(|e| format!("无法检查主密码文件：{e}"))?;
+        if exists && !rotating {
+            return Err("已有另一份主密码凭据文件；请先备份并检查它，避免覆盖已有凭据".into());
         }
-
-        existing
-            .create(&password.password, &entries)
+        if rotating && !password.force {
+            return Err("已经有一个主密码凭据文件；重设会重新加密它，确认请加上 force".into());
+        }
+        let entries = current
+            .all_entries()
+            .map_err(|e| format!("无法读取原凭据：{e}"))?;
+        if current.storage() == Some(CredentialStorage::System) && entries.is_empty() {
+            return Err("当前桌面的系统密钥环为空。请在原来的桌面会话确认凭据后再迁移".into());
+        }
+        let storage = CredentialStorage::EncryptedFile;
+        if password.password.chars().count() < crate::secrets::encrypted::MIN_MASTER_PASSWORD {
+            return Err(SecretError::MasterPasswordTooShort {
+                minimum: crate::secrets::encrypted::MIN_MASTER_PASSWORD,
+            }
+            .to_string());
+        }
+        if !rotating
+            && self.config.read().await.sync.credential_storage.is_none()
+            && let Some(previous) = current.storage()
+        {
+            self.persist_credential_storage(previous).await?;
+        }
+        if rotating && self.config.read().await.sync.credential_storage != Some(storage) {
+            // 落盘失败时，旧文件和旧密码仍然有效。
+            self.persist_credential_storage(storage).await?;
+        }
+        file.create(&password.password, &entries)
             .map_err(|e| e.to_string())?;
-        // Adopt the very handle we just sealed: a fresh one would be locked.
-        self.sync.adopt(Keyring::from_encrypted(existing));
-
-        // B2：明文文件里的东西已经进了加密文件 ⇒ 明文不该继续留在盘上。
-        let plain_warning = self.drop_migrated_plaintext().err();
-
-        tracing::info!(
-            "凭据已存入主密码文件 {}（{} 条）",
-            path.display(),
-            entries.len()
-        );
+        let target = Keyring::from_encrypted(file);
+        target.verify_entries(&entries).map_err(|e| e.to_string())?;
+        if !rotating && let Err(error) = self.persist_credential_storage(storage).await {
+            let file = target.encrypted_store().expect("刚创建的加密文件");
+            return Err(match file.remove() {
+                Ok(()) => error,
+                Err(cleanup) => format!("{error}；新的加密副本未能清理：{cleanup}；原凭据保留"),
+            });
+        }
+        self.sync.adopt(target);
+        let warning = if rotating {
+            None
+        } else {
+            cleanup_warning(&current, &entries)
+        };
         Ok(json!({
             "stored": true,
             "path": path.display().to_string(),
             "count": entries.len(),
-            "plain_warning": plain_warning,
+            "plain_warning": warning,
         }))
     }
 
-    /// 明文凭据文件在成功搬进主密码文件之后必须消失（B2）。
-    ///
-    /// 三道关，缺一不可：
-    ///   ① 明文文件本来就不在 ⇒ 什么都不用做；
-    ///   ② **明文里每一条**都必须能在刚写好的加密文件里读回来、值也一样 —— 对不上就
-    ///      **不删**：宁可多留一份明文，也不能把用户唯一的一份凭据删掉；
-    ///   ③ 删失败 ⇒ 返回一句警告，由调用方说给用户听（**绝不假装成功**）。
-    fn drop_migrated_plaintext(&self) -> Result<(), String> {
-        let path = self.sync.plain_path();
-        let plain = PlainFile::new(&path);
-        if !plain.exists() {
-            return Ok(());
-        }
-        let inside = plain
-            .load()
-            .map_err(|e| format!("明文凭据文件读不出来（{e}），先留着没删"))?;
-        let keyring = self.sync.keyring();
-        for (key, value) in &inside {
-            match keyring.get(*key) {
-                Ok(Some(back)) if back == *value => {}
-                other => {
-                    return Err(format!(
-                        "明文凭据文件没有删掉：{} 没能确认已经写进加密文件（{other:?}）",
-                        key.account()
-                    ));
-                }
-            }
-        }
-        plain
+    /// 忘了主密码时仍可删除文件。已解锁时应使用存放方式切换来保留凭据。
+    pub(in crate::daemon) async fn rpc_sync_clear_master_password(&self) -> Result<Value, String> {
+        let current = self.sync.keyring();
+        let Some(file) = current.encrypted_store().filter(|file| file.exists()) else {
+            return Err("没有主密码凭据文件".into());
+        };
+        let plain = Keyring::plain_file(self.sync.plain_path());
+        plain.verify_entries(&[]).map_err(|_| {
+            "有一份未迁移的明文文件；请先检查并备份它，再删除主密码文件".to_string()
+        })?;
+        self.persist_credential_storage(CredentialStorage::PlainFile)
+            .await?;
+        self.sync.adopt(plain);
+        crate::sync::engine::forget_connection();
+        let warning = file
             .remove()
-            .map_err(|e| format!("明文凭据文件没有删掉：{e}"))?;
-        tracing::info!("明文凭据已搬进主密码文件，原文件已删除：{}", path.display());
-        Ok(())
+            .err()
+            .map(|e| format!("已换成明文文件，但旧主密码文件没有删除：{e}"));
+        Ok(json!({ "removed": warning.is_none(), "warning": warning }))
     }
 
-    /// Delete the master-password file.
-    ///
-    /// The credentials in it go with it; on a machine with no keyring that
-    /// means they are gone. The UI asks twice.
-    pub(in crate::daemon) fn rpc_sync_clear_master_password(&self) -> Result<Value, String> {
-        let path = self.sync.secrets_path();
-        let file = EncryptedFile::new(&path);
-        if !file.exists() {
-            return Err("没有主密码凭据文件".to_string());
-        }
-        file.remove().map_err(|e| e.to_string())?;
-
-        // 重挑一次存储:删掉主密码文件之后该轮到下一级了 —— 便携目录里是明文
-        // 文件,别的地方是密钥环(在跑的话)/明文,见 `Keyring::open_at`。
-        let plain = self.sync.plain_path();
-        let fresh = Keyring::open_at(&path, &plain, crate::config::is_portable_config());
-        self.sync.adopt(fresh);
-        tracing::warn!("主密码凭据文件已删除: {}", path.display());
-        Ok(json!({ "removed": true }))
-    }
-
-    /// Forget the key until the password is entered again.
     pub(in crate::daemon) fn rpc_sync_lock(&self) -> Result<Value, String> {
         let keyring = self.sync.keyring();
         let Some(file) = keyring.encrypted_store() else {
@@ -152,4 +202,11 @@ impl Daemon {
         file.lock();
         Ok(json!({ "locked": true, "store": keyring.kind() }))
     }
+}
+
+fn cleanup_warning(source: &Keyring, entries: &[(SecretKey, String)]) -> Option<String> {
+    source
+        .remove_migrated(entries)
+        .err()
+        .map(|error: SecretError| format!("已迁移到新存储，但原凭据没有完全清理：{error}"))
 }

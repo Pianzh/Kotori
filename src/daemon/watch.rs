@@ -200,6 +200,10 @@ impl Daemon {
         }
         let exe = game.exe.to_string_lossy().to_string();
         let spec = LaunchSpec {
+            #[cfg(unix)]
+            launch_log: None,
+            #[cfg(unix)]
+            gamescope_path: None,
             game_id: &game.id,
             // 观测会话里 `exe` 不是要启动的东西,而是**身份**(见 `LaunchSpec::watch_only`)。
             exe: &exe,

@@ -16,6 +16,7 @@
 
 mod fixture;
 mod fixture_contract;
+mod gamescope_path;
 mod helpers;
 #[path = "../support/native.rs"]
 mod native;
@@ -24,7 +25,9 @@ mod cloud_delete;
 mod daemon;
 #[cfg(target_os = "linux")]
 mod gui_daemon_upgrade;
+mod launch_logs;
 mod library;
+mod multi_client;
 mod pairing;
 mod session;
 mod sync;

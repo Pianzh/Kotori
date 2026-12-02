@@ -18,6 +18,7 @@ mod game_write;
 mod index_download;
 mod index_refresh;
 mod ipc;
+mod log_rpc;
 mod protocol;
 mod root_save_preview;
 // 「游戏分辨率」的自动探测:读窗口那半在 `scale::x11`(只有 unix 有 gamescope),
@@ -33,11 +34,11 @@ use sync_rpc::{ExitUpload, SyncState};
 pub use ipc::ensure_running;
 pub(crate) use ipc::{daemon_lock_released, try_gui_startup_lock};
 
-/// Daemon log file name inside [`config::log_dir`].
-pub const DAEMON_LOG: &str = "daemon.log";
+pub(crate) use crate::logs::DAEMON_LOG;
 
 pub struct Daemon {
     config: Arc<RwLock<Config>>,
+    ui_revisions: Arc<status_rpc::UiRevisions>,
     /// The config file this daemon owns. Remembered rather than re-resolved so
     /// a write can never land on a different file than the one we loaded.
     ///
@@ -69,7 +70,8 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn new(config: Config) -> Self {
-        Self::assemble(config, SyncState::system())
+        let sync = SyncState::system(config.sync.credential_storage);
+        Self::assemble(config, sync)
     }
 
     /// Build a daemon against an explicit secret store.
@@ -100,6 +102,7 @@ impl Daemon {
     fn assemble(config: Config, sync: SyncState) -> Self {
         Self {
             config: Arc::new(RwLock::new(config)),
+            ui_revisions: Arc::default(),
             config_path: Arc::new(RwLock::new(config::config_path())),
             config_sources: Arc::new(status_rpc::ConfigSources::detect()),
             engine: Arc::new(PlatformEngine::new()),
@@ -252,6 +255,7 @@ impl Daemon {
     fn clone_shares(&self) -> Arc<Self> {
         Arc::new(Daemon {
             config: self.config.clone(),
+            ui_revisions: self.ui_revisions.clone(),
             config_path: self.config_path.clone(),
             config_sources: self.config_sources.clone(),
             engine: self.engine.clone(),
@@ -407,6 +411,9 @@ impl Daemon {
                 guard.clone()
             }
         };
+        if candidate.sync.credential_storage != guard.sync.credential_storage {
+            return Err("磁盘上的凭据存放方式已改动，请恢复该字段后在云同步设置里迁移凭据".into());
+        }
         let value = mutate(&mut candidate)?;
         // ⚠ 这里**不再**自动补挂载引用（用户 2026-09-25 定的口径：捕获只发生在
         // "用户把路径交上来"的这一刻，见 `game_write.rs`。从前每次写配置都重扫一遍，
@@ -414,6 +421,9 @@ impl Daemon {
         // candidate.capture_mounts();
         crate::config::save_to(&path, &candidate).map_err(|e| format!("保存配置失败: {e}"))?;
         *guard = candidate;
+        self.ui_revisions
+            .config
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(value)
     }
 }

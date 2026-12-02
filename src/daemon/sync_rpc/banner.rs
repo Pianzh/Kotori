@@ -281,7 +281,7 @@ mod tests {
     async fn an_unconfigured_target_still_answers_with_no_sync() {
         let mut config = crate::config::Config::default();
         config.sync.enabled = true;
-        // 故意留空 bucket：`crate::sync::signature::of` 会给 Err。
+        config.sync.bucket.clear();
         let fake = crate::secrets::testing::FakeTool::new("sync-banner");
         let daemon = crate::daemon::Daemon::with_keyring(config, fake.keyring());
         let reply = daemon.rpc_sync_snapshot("demo").await.expect("不许报错");

@@ -148,16 +148,21 @@ impl ScaleEngine for GamescopeScaleEngine {
             return super::direct::start_direct_session(&self.sessions, &self.events, spec).await;
         }
 
-        if find_binary("gamescope").is_none() {
-            return Err(ScaleError::GamescopeNotFound);
-        }
+        let resolution = crate::util::gamescope::resolve(spec.gamescope_path);
+        let Some(gamescope_path) = resolution.binary else {
+            return Err(ScaleError::GamescopeNotFound(
+                resolution
+                    .custom_warning()
+                    .unwrap_or_else(|| "请安装 gamescope，或在「设置」中指定它的位置".to_string()),
+            ));
+        };
         if find_binary("wine").is_none() {
             return Err(ScaleError::WineNotFound);
         }
 
         let screen = screen_size();
         let cmd = self.compose_command(spec, screen);
-        tracing::debug!("gamescope command: {} {:?}", self.gamescope_path, cmd);
+        tracing::debug!("gamescope executable: {}", gamescope_path.display());
 
         // Run gamescope (and thus wine) with the *game root* as CWD: many
         // visual novels resolve assets/config relative to it.
@@ -171,7 +176,7 @@ impl ScaleEngine for GamescopeScaleEngine {
 
         // Spawn gamescope as process-group leader so we can kill the whole
         // tree later.
-        let mut command = Command::new(&self.gamescope_path);
+        let mut command = Command::new(&gamescope_path);
         command.args(&cmd).current_dir(cwd).process_group(0);
 
         // Run under the resolved prefix instead of whatever wine defaults to.
@@ -192,10 +197,14 @@ impl ScaleEngine for GamescopeScaleEngine {
         if std::env::var_os("ENABLE_GAMESCOPE_WSI").is_none() {
             command.env("ENABLE_GAMESCOPE_WSI", "0");
         }
+        if let Some(log) = spec.launch_log {
+            log.attach(&mut command);
+        }
 
-        let mut child = command
-            .spawn()
-            .map_err(|e| ScaleError::GamescopeStartFailed(format!("{cmd:?}: {e}")))?;
+        let mut child = command.spawn().map_err(|e| {
+            ScaleError::GamescopeStartFailed(format!("{}: {e}", gamescope_path.display()))
+        })?;
+        drop(command);
 
         // Wait a short moment to catch immediate startup failure.
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -205,8 +214,8 @@ impl ScaleEngine for GamescopeScaleEngine {
 
         if let Some(status) = exited {
             return Err(ScaleError::GamescopeStartFailed(format!(
-                "gamescope exited immediately with {status}\ncommand: {} {:?}",
-                self.gamescope_path, cmd
+                "gamescope exited immediately with {status} ({})",
+                gamescope_path.display()
             )));
         }
 

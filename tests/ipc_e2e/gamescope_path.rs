@@ -1,0 +1,89 @@
+use serde_json::{Value, json};
+
+use super::fixture::Fixture;
+use super::helpers::write_script;
+
+#[test]
+fn gamescope_path_updates_the_next_launch_and_environment_check() {
+    let mut fixture = Fixture::new("gamescope-path");
+    let auto_probe = fixture.enable_fake_display();
+    let exe = fixture.dir.join("kotori-gamescope-path-fixture.exe");
+    std::fs::write(&exe, b"").unwrap();
+    let prefix = fixture.dir.join("prefix");
+    std::fs::create_dir_all(prefix.join("drive_c")).unwrap();
+    write_script(&fixture.dir.join("bin/wine"), "#!/bin/sh\necho wine-test\n");
+    write_script(&fixture.dir.join("bin/wineserver"), "#!/bin/sh\nexit 0\n");
+    let custom = fixture.dir.join("gamescope custom");
+    write_script(
+        &custom,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'gamescope version 3.16.42'; exit 0; fi\nexec sleep 8\n",
+    );
+    let next = fixture.dir.join("alternate gamescope");
+    write_script(&next, "#!/bin/sh\nexit 42\n");
+    fixture.start();
+
+    // The fixture starts with an old config, without [launch].
+    let status = fixture.rpc("gamescope.status", Value::Null);
+    assert_eq!(status["result"], json!({ "path": null }), "{status}");
+    let created = fixture.rpc(
+        "game.create",
+        json!({ "name": "Launch Test", "exe_path": exe }),
+    );
+    let game = &created["result"]["id"];
+    assert_eq!(game, "launch-test", "{created}");
+    let updated = fixture.rpc("game.update", json!({ "id": game, "wine_prefix": prefix }));
+    assert_eq!(updated["result"]["success"], true, "{updated}");
+
+    let invalid = fixture.rpc("gamescope.set_path", json!({ "path": "relative" }));
+    assert!(invalid["error"]["message"].is_string(), "{invalid}");
+    let saved = fixture.rpc("gamescope.set_path", json!({ "path": custom }));
+    assert_eq!(saved["result"]["path"], json!(custom), "{saved}");
+    let config_body = std::fs::read_to_string(&fixture.config).unwrap();
+    assert!(config_body.contains("gamescope_path = "), "{config_body}");
+
+    let report = fixture.rpc("env.report", Value::Null);
+    let gamescope = report["result"]["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{report}"))
+        .iter()
+        .find(|check| check["id"] == "gamescope")
+        .unwrap();
+    let detail = gamescope["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("3.16.42") && detail.contains(custom.to_str().unwrap()),
+        "{report}"
+    );
+
+    let launched = fixture.rpc("game.launch", json!({ "id": game }));
+    let session = launched["result"]["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{launched}"));
+    assert!(!auto_probe.exists());
+    let saved = fixture.rpc("gamescope.set_path", json!({ "path": next }));
+    assert_eq!(saved["result"]["path"], json!(next), "{saved}");
+    let status = fixture.rpc("daemon.status", Value::Null);
+    assert_eq!(
+        status["result"]["sessions"][0]["session_id"], session,
+        "{status}"
+    );
+    let stopped = fixture.rpc("game.stop", json!({ "session_id": session }));
+    assert_eq!(stopped["result"]["success"], true, "{stopped}");
+
+    let launched = fixture.rpc("game.launch", json!({ "id": game }));
+    let message = launched["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains(next.to_str().unwrap()) && message.contains("42"),
+        "{launched}"
+    );
+    assert!(!auto_probe.exists());
+
+    let cleared = fixture.rpc("gamescope.set_path", json!({ "path": null }));
+    assert_eq!(cleared["result"], json!({ "path": null }), "{cleared}");
+    assert!(
+        !std::fs::read_to_string(&fixture.config)
+            .unwrap()
+            .contains("gamescope_path")
+    );
+    let launched = fixture.rpc("game.launch", json!({ "id": game }));
+    assert!(auto_probe.exists(), "{launched}");
+}

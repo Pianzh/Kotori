@@ -9,6 +9,8 @@ import { ConfigInfo, DebugPanelItem, EnvCheckRow, WineInfo } from "../types.slin
 import { PathField } from "../widgets/path-field.slint";
 import { AccentButton, StdButton } from "../widgets/buttons.slint";
 import { CardRow, Group, SectionTitle } from "../widgets/card.slint";
+import { GamescopePathSettings } from "gamescope-path.slint";
+import { SettingsLogsEntry } from "settings-logs.slint";
 
 export component SettingsPage inherits ScrollView {
     // 见 `games.slint` 里的长注释:fluent 默认关掉拖拽滚动,没有滚轮的机器要靠这一行。
@@ -265,6 +267,19 @@ export component SettingsPage inherits ScrollView {
             }
         }
 
+        if !root.is-windows : RevealItem {
+            revealed: root.revealed;
+            step: 5;
+            bottom: 8px;
+            SectionTitle { text: "游戏启动"; }
+        }
+        if !root.is-windows : RevealItem {
+            revealed: root.revealed;
+            step: 5;
+            bottom: 24px;
+            GamescopePathSettings { }
+        }
+
         // ── 配置文件 ──────────────────────────────────────────────────────
         RevealItem {
             revealed: root.revealed;
@@ -425,6 +440,13 @@ export component SettingsPage inherits ScrollView {
                     }
                 }
             }
+        }
+
+        RevealItem {
+            revealed: root.revealed;
+            step: 7;
+            bottom: 24px;
+            SettingsLogsEntry { }
         }
 
         // ── 调试面板 ──────────────────────────────────────────────────────

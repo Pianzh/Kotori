@@ -55,6 +55,28 @@ pub(super) fn push_settings(ui: &mut Ui) {
     push_str(w.get_wine_prefix(), &app.wine_prefix_input, |v| {
         w.set_wine_prefix(v)
     });
+    let gamescope = w.global::<GamescopePathState>();
+    push_str(gamescope.get_path(), &app.gamescope.input, |v| {
+        gamescope.set_path(v)
+    });
+    push_bool(
+        gamescope.get_available(),
+        app.daemon_startup == daemon_startup::StartupState::Ready
+            && !app.daemon_paused
+            && !app.gamescope.busy,
+        |v| gamescope.set_available(v),
+    );
+    let (message, ok) = app
+        .gamescope
+        .message
+        .as_ref()
+        .map_or(("", true), |msg| (msg.text(), msg.is_ok()));
+    push_str(gamescope.get_message(), message, |v| {
+        gamescope.set_message(v)
+    });
+    push_bool(gamescope.get_message_ok(), ok, |v| {
+        gamescope.set_message_ok(v)
+    });
 
     // ── 环境检查 ──────────────────────────────────────────────────────────
     let environment = app.environment.clone().unwrap_or_default();

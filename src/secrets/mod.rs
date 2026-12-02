@@ -1,15 +1,7 @@
 //! Secret storage.
 //!
-//! **策略(2026-09-13 用户拍板,取代 ADR-014 的旧顺序)**:默认就是**明文凭据文件**
-//! (权限 0600),密钥环是"有就用、没有不强求",主密码加密文件是留给想更严的人的选项。
-//! 换句话说:**绝不再要求用户为了存个 B2 key 去输主密码或配置密钥环** —— 日常开发工具
-//! (opencode 的 `auth.json`、gh 的 `hosts.yml`)都是这么做的,保护交给文件权限。
-//!
-//! 挑选顺序(`open_default`,从"最严"到"最省事"):
-//!   1. **主密码加密文件**已存在 —— 那是用户的明确选择,而且只有他知道密码;
-//!   2. **系统密钥环**在跑 —— 零输入,由操作系统保护;现存明文凭据顺手搬进去并删掉明文;
-//!   3. **明文凭据文件** —— 默认落点,创建即 0600(见 [`plain`]);
-//!   4. **内存** —— 只剩测试与"连文件都写不下去"的极端情况,进程一退就没了。
+//! 新配置默认使用权限 0600 的明文文件。用户可选系统密钥环或主密码加密文件；
+//! 穿越桌面会话不会自动切换后端或搬迁凭据。
 //!
 //! 两条不变的红线:**绝不自研密码学**(只用 RustCrypto,见 [`encrypted`]);**绝不把明文
 //! 悄悄写进 `config.toml`** —— 凭据只在上面这四个地方之一。
@@ -92,7 +84,7 @@ pub const fn keyring_hint() -> &'static str {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum SecretError {
     #[error("找不到 secret-tool，无法访问系统密钥环。{hint}", hint = keyring_hint())]
     BackendMissing,
@@ -104,7 +96,7 @@ pub enum SecretError {
     /// settings page claim everything is fine while every save fails.
     #[error("系统密钥环没有在运行：{detail}\n{hint}", hint = keyring_hint())]
     BackendNotRunning { detail: String },
-    #[error("这个平台的密钥环后端还没实现（{0}）；密码目前只能保存在内存里")]
+    #[error("这个平台的密钥环后端还没实现（{0}）")]
     BackendUnsupported(&'static str),
     /// The master password did not open the file. Indistinguishable from a
     /// corrupt file, and overwhelmingly the more likely of the two.
@@ -118,6 +110,10 @@ pub enum SecretError {
     Crypto(String),
     #[error("凭据文件读写失败: {0}")]
     Io(String),
+    #[error("目标存储已有不同的凭据（{0}），没有覆盖；请先检查目标存储")]
+    MigrationConflict(&'static str),
+    #[error("写入后无法确认目标凭据；原凭据保留")]
+    MigrationVerification,
     /// ⚠ 空原因绝不留白（BB-06）：`secret-tool` 失败时有可能**什么都不写**，而
     /// "密钥环操作失败: " 这行字既没有信息量，又让人以为界面上漏了一步。兜底那句
     /// 至少说清了"原因不明"，用户才知道该去查后端而不是找界面。
@@ -140,7 +136,8 @@ impl SecretError {
             return Self::Command("secret-tool 失败但没有输出".to_string());
         }
         Self::BackendNotRunning {
-            detail: stderr.to_string(),
+            // 外部工具的输出不可信，可能包含它刚处理的凭据。
+            detail: "Secret Service 请求失败或未解锁".to_string(),
         }
     }
 }

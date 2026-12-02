@@ -118,7 +118,13 @@ impl App {
                         // 的书签推进过去,下一次只发改过的字段(游戏盘没挂载时
                         // 也不会因为重发旧路径而白报错)。另外两组没动过,别碰。
                         match scope {
-                            SaveScope::Auto => {}
+                            SaveScope::Auto => {
+                                self.refresh.auto_baseline = Some(attempt.draft.clone());
+                                draft.launch_args_original = attempt.draft.launch_args.clone();
+                                draft.direct_launch_original = attempt.draft.direct_launch;
+                                draft.auto_watch_original = attempt.draft.auto_watch;
+                                draft.process_name_original = attempt.draft.process_name.clone();
+                            }
                             SaveScope::Paths => {
                                 draft.root_save_editor.invalidate_location();
                                 draft.game_dir_original = attempt.draft.game_dir.clone();
@@ -176,15 +182,7 @@ impl App {
         }
         // 存完把库读一遍:列表与"已存值"要跟上,否则退出这一页再进来看到的是旧的。
         // 页面自己的副本不会被它重置(种子没动,见 game-settings.slint)。
-        let socket = self.daemon_socket.clone();
-        Task::batch([
-            error_task,
-            self.activity(
-                "重新载入游戏库",
-                async move { load_games_from(&socket).await },
-                Message::GamesLoaded,
-            ),
-        ])
+        Task::batch([error_task, self.read_library(true)])
     }
 
     /// 「重置」：作废挂在防抖窗口里的那一笔，再按「已存值」把页面铺一遍。
@@ -202,6 +200,7 @@ impl App {
             .as_ref()
             .is_none_or(|draft| draft.matches_stored(&game));
         self.draft = Some(Draft::from_game(&game));
+        self.refresh.auto_baseline = self.draft.clone();
         self.report_saved(
             if unchanged {
                 "没有未保存的改动"

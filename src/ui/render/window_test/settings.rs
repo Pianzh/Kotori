@@ -22,6 +22,11 @@ pub(super) fn settings_page(mut ui: Ui) {
     show_tab(&mut ui, Tab::Settings);
     ui.app.sync_form.master_password.clear();
     render(&mut ui);
+    let logs = ui.window.global::<LogBoard>();
+    logs.set_mode(2);
+    logs.set_text("Kotori GUI diagnostics\n".repeat(200).into());
+    fits(&ui, &["SettingsLogsPage", "TextEdit"]);
+    logs.set_mode(0);
 
     // 调试面板那一块（见 `src/ui/debug.rs`）：**feature 关着时它必须从用户眼前消失** ——
     // 那一块在 `.slint` 里是常驻的，靠 render 每帧推的 `debug-visible` 藏起来，默认值不算数；
@@ -85,6 +90,16 @@ pub(super) fn settings_page(mut ui: Ui) {
     render(&mut ui);
     ui.app.wine_msg = Some("保存失败: 这不是一个 wine prefix（缺少 drive_c）".into());
     render(&mut ui);
+    assert_eq!(
+        count(&ui, "GamescopePathSettings"),
+        usize::from(!IS_WINDOWS)
+    );
+    ui.app.gamescope.input = "/opt/gamescope/bin/gamescope".into();
+    render(&mut ui);
+    assert_eq!(
+        ui.window.global::<GamescopePathState>().get_path(),
+        "/opt/gamescope/bin/gamescope"
+    );
 
     // 配置放在哪:三种样子都渲染一遍 —— 便携 / 默认 / 被环境变量钉死(两只按钮都
     // 灰着),外加一句切换回话。
@@ -420,6 +435,22 @@ pub(super) fn settings_page(mut ui: Ui) {
         .invoke_delete_master_confirmed();
     assert_app(&|app| {
         assert!(!app.sync_form.confirm_master_delete);
+        assert!(app.sync_form.busy);
+    });
+    with_ui(|ui| ui.app.sync_form.busy = false);
+
+    let board = window.global::<SyncBoard>();
+    board.invoke_storage_requested(4);
+    assert_app(&|app| {
+        assert!(app.sync_form.confirm_storage);
+        assert_eq!(app.sync_form.pending_storage, 4);
+    });
+    board.invoke_storage_cancelled();
+    assert_app(&|app| assert!(!app.sync_form.confirm_storage));
+    board.invoke_storage_requested(4);
+    board.invoke_storage_confirmed();
+    assert_app(&|app| {
+        assert!(!app.sync_form.confirm_storage);
         assert!(app.sync_form.busy);
     });
     with_ui(|ui| ui.app.sync_form.busy = false);

@@ -2,6 +2,8 @@
 
 pub mod exec;
 pub mod executor;
+#[cfg(unix)]
+pub(crate) mod gamescope;
 
 use std::path::Path;
 

@@ -5,6 +5,7 @@
 //! 和 `parse::sync` 里的 `credentials_label` 是一对,而不是和游戏状态住一起。
 
 use crate::ui::*;
+use std::collections::BTreeSet;
 
 /// 启动前那一问里"**疑似找到的那一条**"（daemon 只报事实）。
 ///
@@ -88,6 +89,9 @@ pub struct SyncStatus {
     pub store_kind: String,
     /// Only meaningful for `encrypted-file`.
     pub store_locked: bool,
+    pub store_problem: String,
+    pub system_storage_supported: bool,
+    pub can_start_empty: bool,
     /// `keyring.store.path` —— 明文/加密两种文件模式下就是那个文件的路径
     /// (系统密钥环与内存那一级没有路径,是空串)。
     pub store_path: String,
@@ -173,9 +177,9 @@ impl SyncStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(in crate::ui) enum CredentialStore {
     /// 系统密钥环(Secret Service;Windows 上是将来要接的凭据管理器)。
-    #[default]
     System,
     /// **默认落点**:明文凭据文件(权限 0600),见 `secrets/plain.rs`。
+    #[default]
     Plain,
     /// 可选:主密码加密文件(Argon2id + ChaCha20-Poly1305,见 `secrets/encrypted.rs`)。
     File,
@@ -184,14 +188,13 @@ pub(in crate::ui) enum CredentialStore {
 }
 
 impl CredentialStore {
-    /// `sync.status` 里的 `keyring.store.kind`。不认识的答复按最坏情况算:
-    /// 当作系统密钥环,不吓唬用户。
+    /// `sync.status` 里的 `keyring.store.kind`；尚未取得状态时展示配置默认值。
     pub(in crate::ui) fn from_wire(kind: &str) -> Self {
         match kind {
-            "plain-file" => Self::Plain,
+            "system" => Self::System,
             "encrypted-file" => Self::File,
             "session-only" => Self::Session,
-            _ => Self::System,
+            _ => Self::Plain,
         }
     }
 
@@ -284,11 +287,10 @@ pub(in crate::ui) fn engine_switched_note(engine: &str) -> String {
 #[derive(Debug, Clone, Default)]
 pub(in crate::ui) struct SyncForm {
     pub(in crate::ui) loaded: bool,
-    /// Set as soon as the user edits a *settings* field. `sync.status` replies
-    /// can land seconds after the request (the daemon probes the keyring on the
-    /// way), so a reply that was already in flight must never overwrite what
-    /// the user is in the middle of typing. Cleared once a save succeeds.
-    pub(in crate::ui) settings_dirty: bool,
+    /// 保存开始时把已发送的字段移到 `saving`；期间继续编辑会重新进入 `edited`。
+    edited: BTreeSet<SyncField>,
+    saving: BTreeSet<SyncField>,
+    default_bucket_pending: bool,
     pub(in crate::ui) enabled: bool,
     /// 选的引擎：`rclone` | `kopia`。空串按 `rclone` 算（老配置没有这个键）。
     pub(in crate::ui) engine: String,
@@ -311,6 +313,8 @@ pub(in crate::ui) struct SyncForm {
     pub(in crate::ui) kopia_password: String,
     /// 删除主密码凭据文件前的二次确认(里面的凭据会一起消失)。
     pub(in crate::ui) confirm_master_delete: bool,
+    pub(in crate::ui) pending_storage: i32,
+    pub(in crate::ui) confirm_storage: bool,
     /// kopia 的"连接信息"默认折叠 —— 里面有桶名和密码状态,不该一打开就摊开。
     pub(in crate::ui) connection_revealed: bool,
     /// 表单下面那句话。**带语义**（B13）：写入的人显式说这是好消息还是坏消息，
@@ -320,51 +324,99 @@ pub(in crate::ui) struct SyncForm {
 }
 
 impl SyncForm {
+    const SETTINGS: [(SyncField, &'static str); 6] = [
+        (SyncField::Endpoint, "endpoint"),
+        (SyncField::Bucket, "bucket"),
+        (SyncField::Prefix, "prefix"),
+        (SyncField::KeepVersions, "keep_versions"),
+        (SyncField::RcloneBinary, "rclone_binary"),
+        (SyncField::KopiaBinary, "kopia_binary"),
+    ];
+
+    fn input_mut(&mut self, field: SyncField) -> &mut String {
+        match field {
+            SyncField::Endpoint => &mut self.endpoint,
+            SyncField::Bucket => &mut self.bucket,
+            SyncField::Prefix => &mut self.prefix,
+            SyncField::KeepVersions => &mut self.keep_versions,
+            SyncField::RcloneBinary => &mut self.rclone_binary,
+            SyncField::KopiaBinary => &mut self.kopia_binary,
+            SyncField::KeyId => &mut self.key_id,
+            SyncField::AppKey => &mut self.app_key,
+        }
+    }
+
+    pub(in crate::ui) fn edit(&mut self, field: SyncField, value: String) {
+        *self.input_mut(field) = value;
+        if !matches!(field, SyncField::KeyId | SyncField::AppKey) {
+            self.edited.insert(field);
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn settings_dirty(&self) -> bool {
+        !self.edited.is_empty() || !self.saving.is_empty()
+    }
+
     /// Fill the form from what the daemon reports. Secrets are never echoed, so
     /// their inputs are left alone here: they are only cleared when a save
     /// actually consumed them (`SyncCredentialsSaved`).
-    ///
-    /// Everything is skipped while `settings_dirty` is set — see the field.
-    pub(in crate::ui) fn apply(&mut self, status: &SyncStatus, settings: &Value) {
+    pub(in crate::ui) fn apply(&mut self, _status: &SyncStatus, settings: &Value) {
         self.loaded = true;
         self.confirm_master_delete = false;
-        let _ = status;
-        if self.settings_dirty {
-            return;
+        if !self.busy {
+            self.enabled = settings["enabled"].as_bool().unwrap_or(false);
+            self.engine = engine_field(settings);
         }
-        self.enabled = settings["enabled"].as_bool().unwrap_or(false);
-        self.engine = engine_field(settings);
-        self.endpoint = str_field(settings, "endpoint");
-        self.bucket = str_field(settings, "bucket");
-        self.prefix = str_field(settings, "prefix");
-        self.keep_versions = settings["keep_versions"].as_u64().unwrap_or(0).to_string();
-        self.rclone_binary = str_field(settings, "rclone_binary");
-        self.kopia_binary = str_field(settings, "kopia_binary");
+        let bucket = settings["bucket"].as_str().unwrap_or_default();
+        self.default_bucket_pending = bucket.trim().is_empty();
+        for (field, key) in Self::SETTINGS {
+            if self.edited.contains(&field) || self.saving.contains(&field) {
+                continue;
+            }
+            let value = match field {
+                SyncField::Bucket if self.default_bucket_pending => {
+                    crate::config::DEFAULT_SYNC_BUCKET.into()
+                }
+                SyncField::KeepVersions => settings[key].as_u64().unwrap_or(0).to_string(),
+                _ => str_field(settings, key),
+            };
+            *self.input_mut(field) = value;
+        }
     }
 
-    /// The patch sent to `sync.set_settings`.
-    ///
-    /// `Err` 是给用户看的一句话:非法输入绝不能被 `unwrap_or(0)` 悄悄变成"永不删版本" ——
-    /// 那与"我想限制云端留几份"正好相反,而界面还会报"已保存"。
-    pub(in crate::ui) fn patch(&self) -> Result<Value, String> {
-        // 空 = 不填(用 daemon 的默认);非空必须是整数 —— 半截数字是用户能改的错误,不是
-        // 静默退回默认(与 `parse/scale.rs` 同一条规矩)。
-        let keep = match self.keep_versions.trim() {
-            "" => 0,
-            raw => raw
-                .parse::<u32>()
-                .map_err(|_| format!("保留份数必须是整数（当前 {raw}）"))?,
-        };
-        Ok(serde_json::json!({
-            "enabled": self.enabled,
-            "engine": if self.engine.trim().is_empty() { "rclone" } else { self.engine.trim() },
-            "endpoint": self.endpoint.trim(),
-            "bucket": self.bucket.trim(),
-            "prefix": self.prefix.trim(),
-            "keep_versions": keep,
-            "rclone_binary": self.rclone_binary.trim(),
-            "kopia_binary": self.kopia_binary.trim(),
-        }))
+    pub(in crate::ui) fn begin_settings_save(
+        &mut self,
+    ) -> Result<serde_json::Map<String, Value>, String> {
+        let mut patch = serde_json::Map::new();
+        if self.default_bucket_pending && !self.edited.contains(&SyncField::Bucket) {
+            patch.insert("use_default_bucket_if_empty".into(), Value::Bool(true));
+        }
+        for (field, key) in Self::SETTINGS {
+            if !self.edited.contains(&field) {
+                continue;
+            }
+            let text = self.input_mut(field).trim();
+            let value = match field {
+                SyncField::KeepVersions if text.is_empty() => Value::from(0),
+                SyncField::KeepVersions => Value::from(
+                    text.parse::<u32>()
+                        .map_err(|_| format!("保留份数必须是整数（当前 {text}）"))?,
+                ),
+                _ => Value::String(text.to_owned()),
+            };
+            patch.insert(key.into(), value);
+        }
+        self.saving = std::mem::take(&mut self.edited);
+        Ok(patch)
+    }
+
+    pub(in crate::ui) fn finish_settings_save(&mut self, success: bool) {
+        if success {
+            self.saving.clear();
+        } else {
+            self.edited.append(&mut self.saving);
+        }
     }
 }
 
@@ -377,6 +429,23 @@ pub(in crate::ui) fn background_auto_sync_patch(enabled: bool) -> serde_json::Ma
 mod tests {
     use super::*;
     use crate::ui::test_support::{sync_payload, sync_status_fixture};
+
+    #[test]
+    fn an_empty_legacy_bucket_can_be_saved_without_retyping_it() {
+        let mut form = SyncForm::default();
+        let status = sync_status_fixture();
+        form.apply(&status, &serde_json::json!({"bucket": ""}));
+        assert_eq!(form.bucket, crate::config::DEFAULT_SYNC_BUCKET);
+        let patch = form.begin_settings_save().unwrap();
+        assert_eq!(
+            Value::Object(patch),
+            serde_json::json!({"use_default_bucket_if_empty": true})
+        );
+        form.finish_settings_save(true);
+        form.apply(&status, &serde_json::json!({"bucket": "my-private-bucket"}));
+        assert_eq!(form.bucket, "my-private-bucket");
+        assert!(form.begin_settings_save().unwrap().is_empty());
+    }
 
     #[test]
     fn the_sync_form_seeds_from_settings_and_never_from_secrets() {
@@ -396,18 +465,16 @@ mod tests {
         assert!(form.key_id.is_empty());
         assert!(form.app_key.is_empty());
 
-        // The patch mirrors the form, trimmed.
-        form.bucket = "  spaced  ".into();
-        form.rclone_binary = "  D:\\tools\\rclone  ".into();
-        let patch = form.patch().unwrap();
-        assert_eq!(patch["bucket"], "spaced");
-        assert_eq!(patch["enabled"], true);
-        // 两个"程序位置"也是 `[sync]` 里的设置项，随这一笔一起提交，同样 trim。
-        assert_eq!(patch["rclone_binary"], "D:\\tools\\rclone");
-        assert_eq!(patch["kopia_binary"], "");
-        assert!(
-            patch.get("key_id").is_none() && patch.get("force").is_none(),
-            "settings patches must carry no secrets: {patch}"
+        form.edit(SyncField::Bucket, "  spaced  ".into());
+        form.edit(SyncField::RcloneBinary, "  D:\\tools\\rclone  ".into());
+        form.edit(SyncField::KopiaBinary, String::new());
+        form.edit(SyncField::KeyId, "credential".into());
+        let patch = form.begin_settings_save().unwrap();
+        assert_eq!(
+            Value::Object(patch),
+            serde_json::json!({
+                "bucket": "spaced", "rclone_binary": "D:\\tools\\rclone", "kopia_binary": "",
+            })
         );
     }
 
@@ -418,20 +485,20 @@ mod tests {
         let mut form = SyncForm::default();
         form.apply(&sync_status_fixture(), &sync_payload()["settings"]);
 
-        form.keep_versions = "abc".into();
-        let error = form.patch().unwrap_err();
+        form.edit(SyncField::KeepVersions, "abc".into());
+        let error = form.begin_settings_save().unwrap_err();
         assert!(error.contains("保留份数"), "{error}");
 
-        form.keep_versions = "  ".into();
-        assert_eq!(form.patch().unwrap()["keep_versions"], 0);
+        form.edit(SyncField::KeepVersions, "  ".into());
+        assert_eq!(form.begin_settings_save().unwrap()["keep_versions"], 0);
     }
 
-    /// 普通表单与独立开关发出去的键，加起来必须恰好覆盖 `[sync]`，且两份不能重叠。
+    /// 普通表单、独立开关和凭据存放方式发出去的设置键，加起来须覆盖 `[sync]`。
     ///
     /// 少了 = 用户改不了那一项（界面上有框、存不进去）；多了 = daemon 那边
     /// `deny_unknown_fields` 会报"参数无效"。
     ///
-    /// 它和 daemon 侧的 `every_sync_config_key_is_accepted_by_the_settings_patch`
+    /// 它和 daemon 侧的 `every_sync_config_key_is_accepted_by_its_settings_rpc`
     /// 是一对：那条保证"收得下"，这条保证"发得全"。两条都绿，这一层才算通 ——
     /// `kopia_binary` 当初就是漏在中间（界面发了、daemon 没收，谁都没吭声）。
     #[test]
@@ -439,8 +506,14 @@ mod tests {
         let mut form = SyncForm::default();
         form.apply(&sync_status_fixture(), &sync_payload()["settings"]);
 
-        let form_patch = form.patch().unwrap();
+        for (field, _) in SyncForm::SETTINGS {
+            form.edit(field, String::new());
+        }
+        let form_patch = form.begin_settings_save().unwrap();
+        let immediate_settings = serde_json::json!({"enabled": false, "engine": "rclone"});
         let background_patch = background_auto_sync_patch(false);
+        let storage_patch = crate::ui::tasks::credential_storage_patch("plain-file", false);
+        assert_eq!(storage_patch["credential_storage"], "plain-file");
         assert_eq!(background_patch.len(), 1, "独立开关只提交自己的字段");
         assert_eq!(
             background_patch["background_auto_sync"].as_bool(),
@@ -453,10 +526,10 @@ mod tests {
 
         // 拼接键后排序，重复键照样会让断言失败，避免普通表单覆盖独立保存的开关。
         let mut patched: Vec<_> = form_patch
-            .as_object()
-            .unwrap()
             .keys()
+            .chain(immediate_settings.as_object().unwrap().keys())
             .chain(background_patch.keys())
+            .chain(storage_patch.keys())
             .collect();
         let config = serde_json::to_value(crate::config::SyncConfig::default()).unwrap();
         let mut expected: Vec<_> = config.as_object().unwrap().keys().collect();

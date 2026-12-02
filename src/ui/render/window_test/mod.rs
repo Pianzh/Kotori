@@ -148,6 +148,16 @@ fn library_and_sync_pages_render_without_a_display() {
     render(&mut ui);
     ui.window.set_game_open(true);
     render(&mut ui);
+    let logs = ui.window.global::<LogBoard>();
+    logs.set_game_id("demo".into());
+    logs.set_mode(1);
+    logs.set_text("Wine stderr\n启动失败".into());
+    if IS_WINDOWS {
+        assert_eq!(count(&ui, "LogViewer"), 0);
+    } else {
+        fits(&ui, &["LogViewer", "TextEdit"]);
+    }
+    logs.set_mode(0);
 
     // 三种形态的存档位置各一条(下拉、占位符、删除按钮都要能用)。
     let kinds = ["windows", "relative", "absolute"];

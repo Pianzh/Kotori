@@ -3,9 +3,9 @@
 // 这两个只在 unix 测试里用(windows 的密钥环后端还没实现,那几条测试整条
 // `#[cfg(unix)]`,见下面的 `FakeTool`)。
 #[cfg(unix)]
-use super::keyring::adopt_plain_entries;
-#[cfg(unix)]
 use super::plain::PlainFile;
+#[cfg(unix)]
+use crate::config::CredentialStorage;
 // 假 secret-tool 是 shell 脚本,只在 Unix 上能跑 —— 用到它的测试全部
 // #[cfg(unix)],Windows 的密钥环后端(凭据管理器)实现后再补那边的夹具。
 #[cfg(unix)]
@@ -142,38 +142,7 @@ fn missing_backend_is_reported_instead_of_falling_back_to_plaintext() {
 }
 
 #[test]
-fn system_detection_reports_what_is_on_this_machine() {
-    // The real answer depends on the machine; the contract is that it either
-    // yields a usable handle or a clear "no keyring here" error.
-    match Keyring::system() {
-        Ok(keyring) => assert!(!keyring.is_ephemeral()),
-        Err(error) => {
-            // Any of the three "not usable here" states is a valid answer
-            // depending on the machine.
-            assert!(
-                matches!(
-                    error,
-                    SecretError::BackendMissing
-                        | SecretError::BackendUnsupported(_)
-                        | SecretError::BackendNotRunning { .. }
-                ),
-                "{error:?}"
-            );
-        }
-    }
-}
-
-/// **策略(2026-09-13)**:没有密钥环时落点是**明文 0600 文件**,不是内存。
-///
-/// 这条测试以前断言的是反过来的东西("绝不退化成明文")—— 用户明确改了这个决定:
-/// 日常工具(opencode / gh)都是明文 0600,不该为了一个 B2 key 逼用户输主密码。
-/// 现在硬性的部分变成:**必须能持久化,而且必须是 0600**。
-///
-/// "没有密钥环"是**注入**的,不是指望这台机器恰好没有:Plasma 会话里
-/// `ksecretd` 是被桌面拉起来的,KDE 上跑就会走到密钥环那一支(那是对的行为,
-/// 不是这条测试要断言的东西)。见 [`Keyring::open_default_with`]。
-#[test]
-fn a_machine_without_a_keyring_falls_back_to_a_private_plain_file() {
+fn a_new_config_uses_a_private_plain_file() {
     let dir = std::env::temp_dir().join(format!(
         "kotori-plain-default-{}-{}",
         std::process::id(),
@@ -183,7 +152,8 @@ fn a_machine_without_a_keyring_falls_back_to_a_private_plain_file() {
     let encrypted = dir.join("secrets.json");
     let plain = dir.join("credentials.json");
 
-    let store = Keyring::open_default_with(Err(SecretError::BackendMissing), &encrypted, &plain);
+    let selection = crate::config::SyncConfig::default().credential_storage;
+    let store = Keyring::open_at(selection, &encrypted, &plain, false);
     assert!(!store.is_ephemeral(), "明文文件是能持久化的,不该报成临时的");
     assert_eq!(
         store.kind(),
@@ -199,7 +169,7 @@ fn a_machine_without_a_keyring_falls_back_to_a_private_plain_file() {
         Some("005keyid")
     );
     // 换一个句柄重开(等价于守护进程重启),凭据要还在。
-    let reopened = Keyring::open_default_with(Err(SecretError::BackendMissing), &encrypted, &plain);
+    let reopened = Keyring::open_at(selection, &encrypted, &plain, false);
     assert_eq!(
         reopened.get(SecretKey::B2KeyId).unwrap().as_deref(),
         Some("005keyid")
@@ -215,11 +185,9 @@ fn a_machine_without_a_keyring_falls_back_to_a_private_plain_file() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// 有密钥环时:明文里已有的凭据要**搬进去**,搬全了就把明文删掉 —— 能不留明文就不留。
-/// (用户 2026-09-13:"密钥环作为可选使用"。)
 #[cfg(unix)]
 #[test]
-fn a_keyring_that_shows_up_takes_over_the_plaintext_file() {
+fn migration_copies_entries_before_removing_the_source() {
     let fake = FakeTool::new("takeover");
     let keyring = fake.keyring();
     let dir = std::env::temp_dir().join(format!(
@@ -233,7 +201,11 @@ fn a_keyring_that_shows_up_takes_over_the_plaintext_file() {
     file.store(&[(SecretKey::B2KeyId, "005keyid".to_string())])
         .unwrap();
 
-    adopt_plain_entries(&keyring, &plain);
+    let source = Keyring::plain_file(&plain);
+    let entries = source.all_entries().unwrap();
+    keyring.import_entries(&entries).unwrap();
+    assert!(plain.exists());
+    source.remove_migrated(&entries).unwrap();
 
     assert_eq!(
         keyring.get(SecretKey::B2KeyId).unwrap().as_deref(),
@@ -244,12 +216,28 @@ fn a_keyring_that_shows_up_takes_over_the_plaintext_file() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// 挑选顺序本身:密钥环在跑时它赢,明文里的东西被搬走后不再留明文。
-/// (顺序的另外两档——加密文件优先、都没有则明文——由上面两条测试覆盖。)
-#[cfg(unix)]
 #[test]
-fn a_running_keyring_wins_over_the_plaintext_file() {
-    let fake = FakeTool::new("wins");
+fn migration_preserves_both_stores_if_the_destination_conflicts() {
+    let source = Keyring::memory();
+    source.set(SecretKey::B2AppKey, "source").unwrap();
+    let target = Keyring::memory();
+    target.set(SecretKey::B2AppKey, "destination").unwrap();
+    assert!(matches!(
+        target.import_entries(&source.all_entries().unwrap()),
+        Err(SecretError::MigrationConflict(_))
+    ));
+    assert_eq!(
+        source.get(SecretKey::B2AppKey).unwrap().as_deref(),
+        Some("source")
+    );
+    assert_eq!(
+        target.get(SecretKey::B2AppKey).unwrap().as_deref(),
+        Some("destination")
+    );
+}
+
+#[test]
+fn a_legacy_plaintext_file_is_preserved() {
     let dir = std::env::temp_dir().join(format!(
         "kotori-wins-{}-{}",
         std::process::id(),
@@ -262,19 +250,19 @@ fn a_running_keyring_wins_over_the_plaintext_file() {
         .store(&[(SecretKey::B2KeyId, "005keyid".to_string())])
         .unwrap();
 
-    let store = Keyring::open_default_with(Ok(fake.keyring()), &encrypted, &plain);
+    let store = Keyring::open_at(None, &encrypted, &plain, false);
 
     assert!(
-        matches!(store.kind(), StoreKind::System { .. }),
+        matches!(store.kind(), StoreKind::PlainFile { .. }),
         "{:?}",
         store.kind()
     );
     assert_eq!(
         store.get(SecretKey::B2KeyId).unwrap().as_deref(),
         Some("005keyid"),
-        "切到密钥环不能把已有凭据弄丢"
+        "老配置继续读取已有的明文文件"
     );
-    assert!(!plain.exists(), "搬全了就该删掉明文");
+    assert!(plain.exists());
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -284,7 +272,6 @@ fn a_running_keyring_wins_over_the_plaintext_file() {
 #[cfg(unix)]
 #[test]
 fn an_encrypted_file_wins_over_a_running_keyring() {
-    let fake = FakeTool::new("encrypted-first");
     let dir = std::env::temp_dir().join(format!(
         "kotori-encfirst-{}-{}",
         std::process::id(),
@@ -301,7 +288,7 @@ fn an_encrypted_file_wins_over_a_running_keyring() {
         )
         .unwrap();
 
-    let store = Keyring::open_default_with(Ok(fake.keyring()), &encrypted, &plain);
+    let store = Keyring::open_at(None, &encrypted, &plain, false);
 
     assert!(
         matches!(store.kind(), StoreKind::EncryptedFile { .. }),
@@ -318,7 +305,6 @@ fn an_encrypted_file_wins_over_a_running_keyring() {
 #[cfg(unix)]
 #[test]
 fn a_portable_config_never_reaches_for_the_system_keyring() {
-    let fake = FakeTool::new("portable-files-only");
     let dir = std::env::temp_dir().join(format!(
         "kotori-portable-{}-{}",
         std::process::id(),
@@ -328,16 +314,12 @@ fn a_portable_config_never_reaches_for_the_system_keyring() {
     let encrypted = dir.join("secrets.json");
     let plain = dir.join("credentials.json");
 
-    // 对照:同一台机器上,非便携时密钥环会赢。
-    let normal = Keyring::open_default_with(Ok(fake.keyring()), &encrypted, &plain);
-    assert!(
-        matches!(normal.kind(), StoreKind::System { .. }),
-        "{:?}",
-        normal.kind()
-    );
+    let explicit_system =
+        Keyring::open_at(Some(CredentialStorage::System), &encrypted, &plain, true);
+    assert!(explicit_system.get(SecretKey::B2KeyId).is_err());
 
     // 便携:必须落到便携目录里的文件上。
-    let portable = Keyring::open_portable(&encrypted, &plain);
+    let portable = Keyring::open_at(None, &encrypted, &plain, true);
     assert!(
         matches!(portable.kind(), StoreKind::PlainFile { .. }),
         "{:?}",

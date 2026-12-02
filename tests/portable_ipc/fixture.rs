@@ -68,7 +68,7 @@ impl Fixture {
         }
         let config = json!({
             "daemon": {"auto_watch_migrated":true},
-            "sync": {"engine":"rclone", "enabled":true, "bucket":"fixture", "prefix":"saves", "keep_versions":0},
+            "sync": {"engine":"rclone", "enabled":true, "credential_storage":"plain-file", "bucket":"fixture", "prefix":"saves", "keep_versions":0},
         });
         // TOML 序列化负责 Windows 反斜杠转义。
         std::fs::write(dir.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();

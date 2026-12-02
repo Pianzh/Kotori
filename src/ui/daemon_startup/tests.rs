@@ -76,7 +76,7 @@ async fn absent_daemon_is_started_and_must_pass_the_handshake() {
     })
     .await
     .unwrap_err();
-    assert!(failure.contains(ROOT_UNSUPPORTED));
+    assert!(failure.contains("服务协议仍不兼容"), "{failure}");
 }
 
 #[tokio::test]
@@ -119,12 +119,12 @@ async fn idle_legacy_is_replaced_once_and_the_same_or_newer_protocol_is_kept() {
 
 #[tokio::test]
 async fn busy_sync_sessions_and_a_second_gui_do_not_trigger_shutdown() {
-    let (dir, socket) = fixture();
     for info in [
         json!({"running": true, "sessions": [{"session_id": "watching"}]}),
         json!({"running": true, "sessions": [], "background_sync": {"running": true}}),
         old_status(),
     ] {
+        let (dir, socket) = fixture();
         let staging = dir
             .path()
             .join(format!("stage-{}", uuid::Uuid::new_v4().simple()));
@@ -147,13 +147,16 @@ async fn busy_sync_sessions_and_a_second_gui_do_not_trigger_shutdown() {
         assert!(
             matches!(outcome, StartupOutcome::Deferred(reason) if reason.contains("另一个界面"))
         );
+        // 并行测试可能正在 fork，单独 drop 后，子进程可在 exec 前短暂持有同一把 flock。
+        // 显式释放模拟 GUI 的锁，让下面只验证服务是否忙碌。
+        lock.unlock().unwrap();
         drop(lock);
         let outcome = connect_with(&socket, dir.path(), &paused, || async {
             panic!("忙时不能重启")
         })
         .await
         .unwrap();
-        assert!(matches!(outcome, StartupOutcome::Busy));
+        assert!(matches!(outcome, StartupOutcome::Busy), "{outcome:?}");
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
         std::fs::remove_file(&socket).unwrap();

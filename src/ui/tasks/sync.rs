@@ -38,13 +38,12 @@ pub(in crate::ui) async fn load_sync_status() -> Result<SyncStatus, String> {
 
 /// Persist the sync settings. The daemon validates and may refuse (an
 /// impossible prefix, say), so its message is surfaced verbatim.
-pub(in crate::ui) async fn save_sync_settings(socket: &Path, patch: Value) -> Result<bool, String> {
-    let params = patch
-        .as_object()
-        .cloned()
-        .ok_or_else(|| "内部错误：设置补丁不是对象".to_string())?;
-    let value = crate::rpc::call(socket, "sync.set_settings", Some(params)).await?;
-    Ok(engine_changed(&value))
+pub(in crate::ui) async fn save_sync_settings(
+    socket: &Path,
+    patch: serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    crate::rpc::call(socket, "sync.set_settings", Some(patch)).await?;
+    Ok(())
 }
 
 /// 只提交"用哪个引擎"这一个字段。
@@ -157,9 +156,40 @@ pub(in crate::ui) async fn lock_credentials(socket: &Path) -> Result<(), String>
 
 /// 删掉主密码凭据文件。里面的凭据一起消失 —— 忘了主密码时这是唯一的出路,
 /// 所以它不需要先解锁(见 `rpc_sync_clear_master_password`)。
-pub(in crate::ui) async fn clear_master_file(socket: &Path) -> Result<(), String> {
-    crate::rpc::call(socket, "sync.clear_master_password", None).await?;
-    Ok(())
+pub(in crate::ui) async fn clear_master_file(socket: &Path) -> Result<Option<String>, String> {
+    let value = crate::rpc::call(socket, "sync.clear_master_password", None).await?;
+    Ok(value
+        .get("warning")
+        .and_then(Value::as_str)
+        .map(str::to_owned))
+}
+
+pub(in crate::ui) async fn set_credential_storage(
+    socket: &Path,
+    storage: &str,
+    start_empty: bool,
+) -> Result<FormMsg, String> {
+    let value = crate::rpc::call(
+        socket,
+        "sync.set_credential_storage",
+        Some(credential_storage_patch(storage, start_empty)),
+    )
+    .await?;
+    Ok(match value.get("warning").and_then(Value::as_str) {
+        Some(warning) => FormMsg::error(warning),
+        None => FormMsg::ok("凭据存放方式已更新"),
+    })
+}
+
+pub(in crate::ui) fn credential_storage_patch(
+    storage: &str,
+    start_empty: bool,
+) -> serde_json::Map<String, Value> {
+    let mut patch = crate::rpc::params([("credential_storage", Value::String(storage.into()))]);
+    if start_empty {
+        patch.insert("start_empty".into(), Value::Bool(true));
+    }
+    patch
 }
 
 /// Seal the current credentials into a master-password file, and say where it
@@ -175,12 +205,10 @@ pub(in crate::ui) async fn set_master_password(
     let value = crate::rpc::call(
         socket,
         "sync.set_master_password",
-        Some(crate::rpc::params([
-            ("password", Value::String(password.to_string())),
-            // The UI asked for the password in a dedicated field; that is the
-            // confirmation.
-            ("force", Value::Bool(true)),
-        ])),
+        Some(crate::rpc::params([(
+            "password",
+            Value::String(password.to_string()),
+        )])),
     )
     .await?;
     let path = str_field(&value, "path");

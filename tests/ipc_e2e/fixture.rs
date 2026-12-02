@@ -153,7 +153,7 @@ exit 0
         // serde 会用当下的默认值(2026-09-18 起是 kopia)—— 不写的话这些端到端测试会
         // 全部转去找 kopia,假 rclone 一次都不会被调用。
         config.push_str(&format!(
-            "\n[sync]\nenabled = {enabled}\nengine = \"rclone\"\nbucket = \"test-bucket\"\nprefix = \"kotori\"\n"
+            "\n[sync]\nenabled = {enabled}\nengine = \"rclone\"\ncredential_storage = \"plain-file\"\nbucket = \"test-bucket\"\nprefix = \"kotori\"\n"
         ));
         std::fs::write(&self.config, config).unwrap();
 
@@ -194,6 +194,7 @@ exit 0
             .env("KOTORI_SOCKET", &self.socket)
             // 不继承外部凭据路径，也不把假 rclone 切换成真实程序。
             .env_remove("KOTORI_SECRETS_FILE")
+            .env("KOTORI_SECRET_TOOL", self.dir.join("no-secret-tool"))
             .env_remove("KOTORI_REAL_RCLONE")
             // 数据目录也搬到临时目录里：同步要在这儿放打包用的临时包，
             // 而一次测试绝不该往用户真正的 `~/.local/share/kotori` 里写东西。

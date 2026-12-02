@@ -3,9 +3,7 @@
 //! 单独成文件，是因为这里只回答"设置长什么样"：能不能开始（`sync::validate`）、
 //! 东西放在哪（`sync::remote_paths`）、凭据从哪来（`crate::secrets`）全在别处。
 //!
-//! **这里不存任何秘密。** B2 的 key 和 kopia 的仓库密码都在操作系统的凭据库里
-//! （见 [`crate::secrets`]），落盘时是加密的，用户还能用标准工具读回来。这个结构
-//! 只装非敏感设置（ADR-010）。
+//! **这里不存任何秘密。** 凭据本身由 [`crate::secrets`] 管理。
 
 use serde::{Deserialize, Serialize};
 
@@ -46,16 +44,23 @@ impl SyncEngine {
     }
 }
 
+/// 凭据的存放方式；配置只记方式，不记任何凭据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CredentialStorage {
+    PlainFile,
+    System,
+    EncryptedFile,
+}
+
 /// Cloud save sync settings.
-///
-/// **Nothing secret is stored here.** The B2 credentials and the kopia repository
-/// password live in the OS keyring (see [`crate::secrets`]), which encrypts them
-/// at rest while still letting their owner read them back with standard tooling.
-/// This struct only holds the non-sensitive settings (ADR-010).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// 老配置缺这个键，需要照顾已有文件或系统密钥环。新建配置明确用明文文件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_storage: Option<CredentialStorage>,
     /// 打开 GUI 后自动遍历参与同步的游戏。仍须启用云同步总开关。
     #[serde(default = "default_background_auto_sync")]
     pub background_auto_sync: bool,
@@ -75,7 +80,7 @@ pub struct SyncConfig {
     /// rather than letting rclone fail with a confusing 404.
     #[serde(default)]
     pub endpoint: String,
-    #[serde(default)]
+    #[serde(default = "default_sync_bucket")]
     pub bucket: String,
     /// Folder inside the bucket that kotori owns.
     #[serde(default = "default_sync_prefix")]
@@ -102,18 +107,34 @@ fn default_sync_prefix() -> String {
     "kotori".to_string()
 }
 
+pub const DEFAULT_SYNC_BUCKET: &str = "kotori-saves";
+
+fn default_sync_bucket() -> String {
+    DEFAULT_SYNC_BUCKET.to_string()
+}
+
 fn default_background_auto_sync() -> bool {
     true
+}
+
+impl SyncConfig {
+    pub(super) fn legacy_default() -> Self {
+        Self {
+            credential_storage: None,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for SyncConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            credential_storage: Some(CredentialStorage::PlainFile),
             background_auto_sync: default_background_auto_sync(),
             engine: SyncEngine::default(),
             endpoint: String::new(),
-            bucket: String::new(),
+            bucket: default_sync_bucket(),
             prefix: default_sync_prefix(),
             keep_versions: 0,
             rclone_binary: String::new(),
@@ -125,6 +146,30 @@ impl Default for SyncConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_bucket_uses_the_default_without_overwriting_existing_targets() {
+        for input in ["", "engine = 'rclone'"] {
+            assert_eq!(
+                toml::from_str::<SyncConfig>(input).unwrap().bucket,
+                DEFAULT_SYNC_BUCKET
+            );
+        }
+        assert_eq!(SyncConfig::default().bucket, DEFAULT_SYNC_BUCKET);
+        assert_eq!(
+            toml::from_str::<SyncConfig>("bucket = 'my-saves'")
+                .unwrap()
+                .bucket,
+            "my-saves"
+        );
+        // 已显式配置的空目标只在用户保存设置时启用表单给出的默认值。
+        assert!(
+            toml::from_str::<SyncConfig>("bucket = ''")
+                .unwrap()
+                .bucket
+                .is_empty()
+        );
+    }
 
     #[test]
     fn background_sync_defaults_on_and_preserves_an_explicit_off() {

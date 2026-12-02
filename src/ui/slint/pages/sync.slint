@@ -150,6 +150,7 @@ export component SyncPage inherits ScrollView {
                     description: "退出游戏后自动上传存档，启动前自动取回较新的版本。";
                     Switch {
                         checked <=> SyncBoard.enabled;
+                        enabled: !SyncBoard.busy;
                         toggled => { SyncBoard.enabled-toggled(SyncBoard.enabled); }
                     }
                 }
@@ -219,12 +220,12 @@ export component SyncPage inherits ScrollView {
                 }
                 Divider { }
                 CardRow {
-                    title: "bucket";
+                    title: "B2 桶名";
                     // ⚠ **别把它搬走**(2026-09-21 用户报"打了字但没保存生效,重开又变回旧的"):
                     // 它 2026-09-18 曾被搬到最下面「凭据」组里,而那一组的按钮是「保存凭据」
                     // —— 那颗**不存桶名**(凭据进密钥环、桶名进 config),于是"填在下面、
                     // 存在上面"变成一个人人都会踩的坑。它现在就在自己的保存按钮上面一行。
-                    description: "在 B2 控制台建的桶名，类型选 Private。桶名全局唯一，重名要换一个。能访问这个桶的 keyID 与 applicationKey 在「凭据」里填。随本组最下面的「保存设置」一起保存。";
+                    description: "默认 kotori-saves。若你在 B2 创建的私有桶使用其他名称，请填实际桶名；两台设备应使用同一个桶。";
                     TextField {
                         field-width: 220px;
                         text <=> SyncBoard.bucket;
@@ -326,7 +327,13 @@ export component SyncPage inherits ScrollView {
             bottom: 24px;
                 SyncCredentialsGroup {
                     store-kind: SyncBoard.store-kind;
-                    store-locked: SyncBoard.store-locked;
+                     store-locked: SyncBoard.store-locked;
+                     store-problem: SyncBoard.store-problem;
+                     system-storage-supported: SyncBoard.system-storage-supported;
+                     can-start-empty: SyncBoard.can-start-empty;
+                     confirm-storage: SyncBoard.confirm-storage;
+                     pending-storage: SyncBoard.pending-storage;
+                     loaded: SyncBoard.loaded;
                     store-path: SyncBoard.store-path;
                     master-file: SyncBoard.master-file;
                     store-name: SyncBoard.store-name;
@@ -342,7 +349,10 @@ export component SyncPage inherits ScrollView {
                     save-credentials => { SyncBoard.save-credentials(); }
                     clear-credentials => { SyncBoard.clear-credentials(); }
                     unlock => { SyncBoard.unlock(); }
-                    set-master-password => { SyncBoard.set-master-password(); }
+                     set-master-password => { SyncBoard.set-master-password(); }
+                     storage-requested(mode) => { SyncBoard.storage-requested(mode); }
+                     storage-cancelled => { SyncBoard.storage-cancelled(); }
+                     storage-confirmed => { SyncBoard.storage-confirmed(); }
                     lock-credentials => { SyncBoard.lock-credentials(); }
                     delete-master-requested => { SyncBoard.delete-master-requested(); }
                     delete-master-cancelled => { SyncBoard.delete-master-cancelled(); }

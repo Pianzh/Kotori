@@ -24,20 +24,32 @@ impl Daemon {
             SyncEngine::Rclone => rclone.clone(),
             SyncEngine::Kopia => kopia.clone(),
         };
-        let secrets: Vec<&str> = self
-            .sync
-            .keyring()
-            .present()
-            .into_iter()
-            .map(|key| key.account())
+        let keyring = self.sync.keyring();
+        let entries = keyring.all_entries();
+        let secrets: Vec<_> = entries
+            .iter()
+            .flatten()
+            .map(|(key, _)| key.account())
             .collect();
+        let store_locked = matches!(
+            keyring.kind(),
+            crate::secrets::StoreKind::EncryptedFile { locked: true, .. }
+        );
+        let store_problem = entries
+            .err()
+            .filter(|_| !store_locked)
+            .map(|error| error.to_string());
+        let can_start_empty =
+            secrets.is_empty() && keyring.storage() == Some(CredentialStorage::System);
 
         // Only meaningful once sync is on; an unfinished setup is not an error
         // while the user is still typing.
         // 只有"开着同步"时才谈"为什么跑不起来"：还在填的过程中不算错。
         // 判据本身在 `actions::readiness_problem`（它只依赖参数，所以能单独测）。
         let problem = if settings.enabled {
-            actions::readiness_problem(&settings, &self.sync.keyring(), engine_binary.as_deref())
+            store_problem.clone().or_else(|| {
+                actions::readiness_problem(&settings, &keyring, engine_binary.as_deref())
+            })
         } else {
             None
         };
@@ -77,11 +89,14 @@ impl Daemon {
             "rclone": rclone,
             "kopia": kopia,
             "keyring": {
-                "backend": self.sync.keyring().describe(),
-                "ephemeral": self.sync.keyring().is_ephemeral(),
+                "backend": keyring.describe(),
+                "ephemeral": keyring.is_ephemeral(),
                 // Which store, and whether it still needs a password. The UI
                 // needs both to offer "unlock" instead of "enter credentials".
-                "store": self.sync.keyring().kind(),
+                "store": keyring.kind(),
+                "problem": store_problem,
+                "can_start_empty": can_start_empty,
+                "system_supported": cfg!(target_os = "linux") && !self.is_portable_source().await,
                 "secrets_file": self.sync.secrets_path().display().to_string(),
                 "min_master_password": crate::secrets::encrypted::MIN_MASTER_PASSWORD,
             },
@@ -179,6 +194,49 @@ fn status_index(settings: &SyncConfig) -> Option<CloudIndex> {
 mod tests {
     use super::super::tests::{call, daemon_at};
     use super::*;
+
+    #[tokio::test]
+    async fn default_bucket_confirmation_only_fills_a_bucket_still_empty_at_save_time() {
+        let (daemon, _) = daemon_at(Keyring::memory());
+        let empty = call(
+            &daemon,
+            "sync.set_settings",
+            r#"{"enabled":false,"bucket":""}"#,
+        )
+        .await;
+        assert_eq!(empty["result"]["settings"]["bucket"], "");
+
+        let default = call(
+            &daemon,
+            "sync.set_settings",
+            r#"{"use_default_bucket_if_empty":true}"#,
+        )
+        .await;
+        assert_eq!(
+            default["result"]["settings"]["bucket"],
+            crate::config::DEFAULT_SYNC_BUCKET
+        );
+
+        // A 看到空桶并显示默认值后，B 先设置桶名并打开同步。
+        call(&daemon, "sync.set_settings", r#"{"bucket":""}"#).await;
+        let other = call(
+            &daemon,
+            "sync.set_settings",
+            r#"{"bucket":"b-bucket","enabled":true}"#,
+        )
+        .await;
+        assert_eq!(other["result"]["settings"]["bucket"], "b-bucket");
+
+        let stale = call(
+            &daemon,
+            "sync.set_settings",
+            r#"{"prefix":"a-prefix","use_default_bucket_if_empty":true}"#,
+        )
+        .await;
+        assert_eq!(stale["result"]["settings"]["prefix"], "a-prefix");
+        assert_eq!(stale["result"]["settings"]["bucket"], "b-bucket");
+        assert_eq!(stale["result"]["settings"]["enabled"], true);
+    }
 
     #[tokio::test]
     async fn background_setting_round_trips_without_changing_the_master_switch() {

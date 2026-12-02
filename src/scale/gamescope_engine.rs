@@ -43,7 +43,6 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// `sessions` only stores session metadata; the live `Child` is owned by a
 /// spawned watcher task that reaps it on exit, preventing zombie accumulation.
 pub struct GamescopeScaleEngine {
-    pub(super) gamescope_path: String,
     pub(super) wine_path: String,
     pub(super) sessions: Arc<RwLock<HashMap<String, ScaleSession>>>,
     /// Lifecycle notifications for whoever wants to react to them (save sync).
@@ -52,15 +51,11 @@ pub struct GamescopeScaleEngine {
 
 impl GamescopeScaleEngine {
     pub fn new() -> Self {
-        let gamescope_path = find_binary("gamescope")
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| "gamescope".to_string());
         let wine_path = find_binary("wine")
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| "wine".to_string());
 
         Self {
-            gamescope_path,
             wine_path,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             events: broadcast::channel(EVENT_BUFFER).0,

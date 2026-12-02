@@ -31,8 +31,13 @@ export global SyncBoard {
     in-out property <bool> ready: false;
     in-out property <string> credentials-label: "";
     in-out property <string> master-hint: "";
-    in-out property <int> store-kind: 0;      // 0 系统密钥环 / 1 主密码文件 / 2 仅本次会话
+    in-out property <int> store-kind: 3;      // 0 系统密钥环 / 1 主密码文件 / 2 仅本次会话 / 3 明文文件
     in-out property <bool> store-locked: false;
+    in-out property <string> store-problem: "";
+    in-out property <bool> system-storage-supported: false;
+    in-out property <bool> can-start-empty: false;
+    in-out property <bool> confirm-storage: false;
+    in-out property <int> pending-storage: 0;
     in-out property <string> store-path: "";
     in-out property <string> master-file: "";
     /// 三级存储里现在生效的那一级的名字(「系统密钥环」/「主密码凭据文件」/「本次会话的内存」)。
@@ -82,6 +87,9 @@ export global SyncBoard {
     callback clear-credentials();
     callback unlock();
     callback set-master-password();
+    callback storage-requested(int);
+    callback storage-cancelled();
+    callback storage-confirmed();
     callback lock-credentials();
     callback delete-master-requested();
     callback delete-master-cancelled();

@@ -34,6 +34,7 @@ impl Keyring {
                     .map(|(_, value)| value));
             }
             Backend::Tool(_) => {}
+            Backend::UnavailableSystem(error) => return Err(error.clone()),
         }
 
         let output = self.run(
@@ -85,6 +86,7 @@ impl Keyring {
                 return file.store(&entries);
             }
             Backend::Tool(_) => {}
+            Backend::UnavailableSystem(error) => return Err(error.clone()),
         }
 
         let label = format!("--label={}", key.label());
@@ -128,6 +130,7 @@ impl Keyring {
                 return file.store(&entries);
             }
             Backend::Tool(_) => {}
+            Backend::UnavailableSystem(error) => return Err(error.clone()),
         }
 
         let output = self.run(
@@ -149,13 +152,14 @@ impl Keyring {
                     key.account()
                 )
             } else {
-                stderr
+                "secret-tool 无法删除该条目".to_string()
             }));
         }
         Ok(())
     }
 
-    /// Which of our secrets exist. Used by the settings page.
+    /// Which of our secrets exist. Test-only; callers use `all_entries` to distinguish errors.
+    #[cfg(test)]
     pub fn present(&self) -> Vec<SecretKey> {
         SecretKey::ALL
             .into_iter()

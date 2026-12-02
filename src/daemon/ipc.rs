@@ -42,7 +42,13 @@ impl Listener {
     /// `&mut self` 只是为了和 Windows 那边的签名一致(那边要换出手里的待命实例),
     /// 这样调用点不用按平台分叉。
     pub(super) async fn accept(&mut self) -> std::io::Result<Stream> {
-        self.inner.accept().await.map(|(stream, _addr)| stream)
+        let (stream, _) = self.inner.accept().await?;
+        // 自定义 socket 可能在共享目录里。日志等本机数据只给同一用户的客户端。
+        // SAFETY: geteuid 不接收指针或其他参数。
+        if stream.peer_cred()?.uid() != unsafe { libc::geteuid() } {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        Ok(stream)
     }
 }
 
@@ -196,14 +202,10 @@ fn try_claim_lock(lock_path: &Path) -> std::io::Result<Option<std::fs::File>> {
 ///
 /// 两个平台的 `ensure_running` 只差"怎么连、怎么起",这块是一样的。
 fn open_daemon_log() -> anyhow::Result<(PathBuf, std::fs::File)> {
-    let log_dir = crate::config::log_dir();
-    std::fs::create_dir_all(&log_dir)?;
-    let log_path = log_dir.join(super::DAEMON_LOG);
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)?;
-    Ok((log_path, log))
+    Ok(crate::logs::open_process_log(
+        &crate::config::log_dir(),
+        super::DAEMON_LOG,
+    )?)
 }
 
 /// 守护进程没跑就把它拉起来,然后等到它的端点真的能连上。
@@ -223,7 +225,7 @@ pub fn ensure_running(socket: &Path) -> anyhow::Result<()> {
     let (log_path, log) = open_daemon_log()?;
 
     std::process::Command::new(std::env::current_exe()?)
-        .arg("daemon")
+        .args(["daemon", "--stdio-logged"])
         .env("KOTORI_SOCKET", socket)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log.try_clone()?))
@@ -290,7 +292,7 @@ pub fn ensure_running(socket: &Path) -> anyhow::Result<()> {
     let (log_path, log) = open_daemon_log()?;
 
     std::process::Command::new(std::env::current_exe()?)
-        .arg("daemon")
+        .args(["daemon", "--stdio-logged"])
         .env("KOTORI_SOCKET", socket)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log.try_clone()?))

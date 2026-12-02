@@ -92,6 +92,7 @@ fn save_kind_at(index: i32) -> String {
 }
 
 pub(super) fn install_callbacks(window: &AppWindow) {
+    super::log_viewer::install(window);
     // ── 外壳 ──────────────────────────────────────────────────────────────
     window.on_tab_changed(|index| dispatch(Message::TabChanged(tab_at(index))));
     window.on_refresh(|| dispatch(Message::Refresh));
@@ -101,6 +102,9 @@ pub(super) fn install_callbacks(window: &AppWindow) {
     window.on_open_game(|id| {
         dispatch(Message::GameSelected(id.to_string()));
         with_ui(|ui| {
+            if ui.app.selected.as_deref() != Some(id.as_str()) {
+                return;
+            }
             ui.window.set_game_open(true);
             // 进页面时抄一份已存值(页面自己拿着可编辑副本,见 game-settings.slint)。
             ui.reseed_detail();
@@ -340,6 +344,9 @@ pub(super) fn install_callbacks(window: &AppWindow) {
     sync_form.on_clear_credentials(|| dispatch(Message::SyncClearCredentials));
     sync_form.on_unlock(|| dispatch(Message::SyncUnlock));
     sync_form.on_set_master_password(|| dispatch(Message::SyncSetMasterPassword));
+    sync_form.on_storage_requested(|mode| dispatch(Message::SyncStorageRequested(mode)));
+    sync_form.on_storage_cancelled(|| dispatch(Message::SyncStorageCancelled));
+    sync_form.on_storage_confirmed(|| dispatch(Message::SyncStorageConfirmed));
     sync_form.on_lock_credentials(|| dispatch(Message::SyncLockCredentials));
     sync_form.on_delete_master_requested(|| dispatch(Message::SyncMasterDeleteRequested));
     sync_form.on_delete_master_cancelled(|| dispatch(Message::SyncMasterDeleteCancelled));
@@ -352,6 +359,9 @@ pub(super) fn install_callbacks(window: &AppWindow) {
     window.on_browse_wine_prefix(|| dispatch(Message::PickPath(PathTarget::WinePrefix)));
     window.on_save_wine_prefix(|| dispatch(Message::SaveWinePrefix));
     window.on_clear_wine_prefix(|| dispatch(Message::ClearWinePrefix));
+    let gamescope = window.global::<GamescopePathState>();
+    gamescope.on_path_changed(|text| dispatch(Message::GamescopePathChanged(one_line(&text))));
+    gamescope.on_set_path(|automatic| dispatch(Message::SetGamescopePath(automatic)));
     // 「重新检查」只是让 daemon 再探一遍;探测本身在 `crate::platform`。
     window.on_env_reload(|| dispatch(Message::EnvironmentReload));
     window.on_config_source_picked(|portable| dispatch(Message::ConfigSourcePicked(portable)));

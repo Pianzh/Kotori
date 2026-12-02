@@ -16,6 +16,10 @@ import { GameSettingsPage } from "pages/game-settings.slint";
 import { AddPage, AddMatchBoard } from "pages/add.slint";
 import { SyncPage } from "pages/sync.slint";
 import { SettingsPage } from "pages/settings.slint";
+import { GamescopePathState } from "pages/gamescope-path.slint";
+export { GamescopePathState }
+import { SettingsLogsPage } from "pages/settings-logs.slint";
+import { LogBoard } from "pages/log-viewer.slint";
 import { ProcessPicker, ProcessPickerState } from "widgets/process-picker.slint";
 import { CloudPickerDialog, CloudPickerState } from "widgets/cloud-picker.slint";
 import { SyncAskDialog, SyncAskState } from "widgets/sync-ask.slint";
@@ -28,6 +32,7 @@ import { SyncBoard } from "state/sync-board.slint";
 import { SyncBannerBoard } from "widgets/sync-banner.slint";
 // 再导出一次是**给 Rust 看的**:只有主文件导出过的全局才生成 `window.global::<…>()`。
 export { ProcessPickerState, SyncAskState, CloudBoard, CloudVersionBoard, AddMatchBoard, CloudPickerState, GameSyncBoard, GameVersionsBoard, SyncBoard, SyncBannerBoard, RootSaveBoard }
+export { LogBoard }
 
 export component AppWindow inherits Window {
     title: "Kotori";
@@ -51,6 +56,12 @@ export component AppWindow inherits Window {
     // ── 外壳 ──────────────────────────────────────────────────────────────
     in-out property <int> tab: 0;                    // 0 游戏库 / 1 添加游戏 / 2 云端存档 / 3 云同步 / 4 设置
     in-out property <bool> game-open: false;         // 游戏库下钻到单游戏设置
+    changed tab => {
+        if (LogBoard.mode == 1 && root.tab != 0) || (LogBoard.mode == 2 && root.tab != 4) {
+            LogBoard.close();
+        }
+    }
+    changed game-open => { if !root.game-open && LogBoard.mode == 1 { LogBoard.close(); } }
     in-out property <string> connection-label: "";
     in-out property <int> connection-state: 0;       // 0 检测中 / 1 已连接 / 2 未连接
     in-out property <bool> can-reconnect: false;
@@ -334,6 +345,7 @@ export component AppWindow inherits Window {
                             path-dirty: root.path-dirty;
                             saves-dirty: root.saves-dirty;
                             mount-supported: root.mount-supported;
+                            is-windows: root.is-windows;
                             saved-msg: root.saved-message;
                             saved-ok: root.saved-ok;
                             confirm-delete: root.confirm-delete;
@@ -428,6 +440,7 @@ export component AppWindow inherits Window {
 
                         if root.tab == 4 : SettingsPage {
                             width: 100%; height: 100%;
+                            visible: LogBoard.mode != 2;
                             service-status: root.service-status;
                             service-state: root.service-state;
                             service-running: root.service-running;
@@ -458,6 +471,8 @@ export component AppWindow inherits Window {
                             save-wine-prefix => { root.save-wine-prefix(); }
                             clear-wine-prefix => { root.clear-wine-prefix(); }
                         }
+
+                        if root.tab == 4 && LogBoard.mode == 2 : SettingsLogsPage { }
 
                         // 「从正在运行的进程里挑」浮层:状态在 `ProcessPickerState` 里
                         // (两个入口共用,不属于任何一页)。画在内容区最后一层 —— 页面

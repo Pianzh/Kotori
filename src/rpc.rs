@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 // 与软件版本号独立。新增 GUI 依赖的 IPC 能力时递增；更高修订应兼容旧 GUI。
-pub(crate) const PROTOCOL_REVISION: u64 = 1;
+pub(crate) const PROTOCOL_REVISION: u64 = 2;
 
 /// 客户端这一侧的连接。
 #[cfg(unix)]

@@ -41,12 +41,10 @@ impl App {
             // 两个"程序位置"是 `[sync]` 里的设置项，所以它们和 bucket 那些一样是**表单
             // 的一部分**（随「保存设置」一起提交），只是另有一个浏览按钮帮着填。
             PathTarget::RcloneBinary => {
-                self.sync_form.rclone_binary = text;
-                self.sync_form.settings_dirty = true;
+                self.sync_form.edit(SyncField::RcloneBinary, text);
             }
             PathTarget::KopiaBinary => {
-                self.sync_form.kopia_binary = text;
-                self.sync_form.settings_dirty = true;
+                self.sync_form.edit(SyncField::KopiaBinary, text);
             }
             PathTarget::GameDir | PathTarget::Exe => {
                 let Some(draft) = self.draft.as_mut() else {

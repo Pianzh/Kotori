@@ -11,6 +11,7 @@ mod daemon;
 mod desktop;
 mod display;
 mod game;
+mod logs;
 mod mount;
 mod picker;
 mod platform;
@@ -27,10 +28,9 @@ mod wine_prefixes;
 use clap::Parser;
 use tracing_subscriber::{EnvFilter, fmt};
 
-/// The GUI's own log, next to the daemon's.
-const UI_LOG: &str = "ui.log";
+use crate::logs::{DAEMON_LOG, UI_LOG};
 
-/// Writes to stderr and, for the GUI, to a file as well.
+/// Writes to stderr and, for the GUI or a manually started daemon, to a file as well.
 ///
 /// The GUI is started from a terminal that the user closes — taking stderr
 /// with it. When it then crashes "for no reason", the only evidence is gone.
@@ -66,18 +66,6 @@ impl<'a> fmt::MakeWriter<'a> for LogWriter {
     fn make_writer(&'a self) -> Self::Writer {
         self.clone()
     }
-}
-
-/// Open the GUI log, or `None` when it cannot be created (logging to stderr is
-/// still better than not starting at all).
-fn open_ui_log() -> Option<std::fs::File> {
-    let dir = config::log_dir();
-    std::fs::create_dir_all(&dir).ok()?;
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join(UI_LOG))
-        .ok()
 }
 
 /// 附到父进程的控制台上,让 CLI 输出还能到达终端。
@@ -118,6 +106,14 @@ fn main() -> anyhow::Result<()> {
     // 不给子命令就是启动 UI。双击 exe(Windows) / 点桌面图标(Linux)走的都是这条路,
     // 否则用户拿到的是一段 help,还得自己猜该敲哪个子命令。`--help` 照旧。
     let command = cli.command.unwrap_or(cli::Command::Ui);
+    #[cfg(unix)]
+    if let cli::Command::LaunchLogRelay { stderr } = command {
+        // stderr 在这个入口是原始捕获文件，不能向它输出错误诊断。
+        if logs::launch::relay(stderr).is_err() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
     // Initialize logging.
     //
@@ -136,15 +132,25 @@ fn main() -> anyhow::Result<()> {
         .map(|config| config.daemon.log_level.trim().to_string())
         .filter(|level| !level.is_empty())
         .unwrap_or_else(|| "info".to_string());
+    let file_log = match &command {
+        cli::Command::Ui => Some(UI_LOG),
+        cli::Command::Daemon {
+            stdio_logged: false,
+        } => Some(DAEMON_LOG),
+        _ => None,
+    };
+    if matches!(&command, cli::Command::Ui | cli::Command::Daemon { .. }) {
+        logs::startup_dir();
+    }
     fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new(format!("{configured},{NOISY}"))),
         )
         .with_writer(LogWriter {
-            file: matches!(&command, cli::Command::Ui)
-                .then(open_ui_log)
-                .flatten()
+            file: file_log
+                .and_then(|name| logs::open_process_log(logs::startup_dir(), name).ok())
+                .map(|(_, file)| file)
                 .map(|file| std::sync::Arc::new(std::sync::Mutex::new(file))),
         })
         .init();
@@ -152,6 +158,8 @@ fn main() -> anyhow::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
 
     match command {
+        #[cfg(unix)]
+        cli::Command::LaunchLogRelay { .. } => unreachable!(),
         cli::Command::Reload => {
             // 配置是 daemon 在内存里持有的,而它也是唯一的写者。手改了
             // `config.toml` 之后不重读,下一次写就会把手改的内容盖掉。
@@ -164,7 +172,7 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        cli::Command::Daemon => {
+        cli::Command::Daemon { .. } => {
             tracing::info!("Starting daemon mode");
             rt.block_on(async { daemon::run().await })?;
         }

@@ -125,11 +125,7 @@ impl App {
                 },
                 Message::LaunchDone,
             ),
-            self.activity(
-                "重新载入游戏库",
-                async { load_without_booting().await },
-                Message::GamesLoaded,
-            ),
+            self.read_library(true),
             refresh_sync,
         ])
     }
@@ -173,11 +169,7 @@ impl App {
                 },
                 Message::LaunchDone,
             ),
-            self.activity(
-                "重新载入游戏库",
-                async { load_without_booting().await },
-                Message::GamesLoaded,
-            ),
+            self.read_library(true),
             refresh_sync,
         ])
     }

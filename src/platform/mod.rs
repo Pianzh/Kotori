@@ -9,9 +9,7 @@
 //! 咬过三次 —— 密钥环装了但桌面没把它拉起来、portal 的名字在总线上但它是按需激活的、
 //! `secret-tool store` 没读 stdin 就退出。
 //!
-//! ⚠ 探测**不许改状态**:这里绝不能调 `Keyring::open_default` —— 它会把明文凭据搬进
-//! 密钥环(ADR-014 的挑选顺序),"点一下环境检查"不该产生这种副作用。这里只用
-//! [`crate::secrets::Keyring::system`],它只问不搬。
+//! ⚠ 探测不改状态：这里只用 [`crate::secrets::Keyring::system`] 查询可用性。
 //!
 //! 文件分工:本文件只管**报告长什么样**(类型、`Report` 与调度);`probes` 管怎么问
 //! 每一项;`distro` 管"缺了该怎么装"。
@@ -198,10 +196,11 @@ pub const fn platform() -> &'static str {
 /// 真正可能慢的是 portal 那一步,它自带 5 秒上限。
 /// 探一遍这台机器。
 ///
-/// 收 [`crate::config::SyncConfig`]，是因为两项探测要尊重**设置页里填的程序位置**
-/// （rclone / kopia 的目录或完整路径）—— 否则用户在界面上指了路，环境检查却还报
-/// "没装"，两处说法就打架了。
-pub async fn report(settings: &crate::config::SyncConfig) -> Report {
+/// 外部程序的探测尊重设置页里填的程序位置。
+pub async fn report(
+    settings: &crate::config::SyncConfig,
+    gamescope_path: Option<&std::path::Path>,
+) -> Report {
     let distro = Distro::detect();
 
     // rclone 算不算必需项,取决于用户选的引擎:引擎是 kopia 时那条路根本不会走到
@@ -217,7 +216,7 @@ pub async fn report(settings: &crate::config::SyncConfig) -> Report {
     // **整个不报**,而不是把结论改成「缺失」。三个平台各有各的清单,不做交集。
     #[cfg(unix)]
     let checks = vec![
-        probes::gamescope(&distro).await,
+        probes::gamescope(&distro, gamescope_path).await,
         probes::wine(&distro).await,
         probes::rclone(&distro, &settings.rclone_binary, rclone_level).await,
         probes::kopia(&distro, &settings.kopia_binary).await,
@@ -228,13 +227,16 @@ pub async fn report(settings: &crate::config::SyncConfig) -> Report {
     ];
 
     #[cfg(windows)]
-    let checks = vec![
-        probes::rclone(&distro, &settings.rclone_binary, rclone_level).await,
-        probes::kopia(&distro, &settings.kopia_binary).await,
-        probes::file_dialog(&distro).await,
-        probes::resolution(),
-        probes::keyring(&distro),
-    ];
+    let checks = {
+        let _ = gamescope_path;
+        vec![
+            probes::rclone(&distro, &settings.rclone_binary, rclone_level).await,
+            probes::kopia(&distro, &settings.kopia_binary).await,
+            probes::file_dialog(&distro).await,
+            probes::resolution(),
+            probes::keyring(&distro),
+        ]
+    };
 
     Report::from_checks(checks)
 }

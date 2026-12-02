@@ -94,12 +94,21 @@ pub fn validate_secrets(
         return Ok(());
     }
 
-    let missing = |key: crate::secrets::SecretKey| !matches!(keyring.get(key), Ok(Some(_)));
-
-    if missing(crate::secrets::SecretKey::B2KeyId) || missing(crate::secrets::SecretKey::B2AppKey) {
-        return Err(SyncError::Config(
-            "密钥环里还没有 B2 凭据，请先在设置页里填写".to_string(),
-        ));
+    use crate::secrets::SecretKey;
+    let read = |key| {
+        keyring
+            .get(key)
+            .map_err(|error| SyncError::Config(error.to_string()))
+    };
+    let id = read(SecretKey::B2KeyId)?;
+    let app_key = read(SecretKey::B2AppKey)?;
+    if id.is_none() || app_key.is_none() {
+        let hint = if keyring.storage() == Some(crate::config::CredentialStorage::System) {
+            "当前桌面的系统密钥环缺少 B2 凭据，请确认是否登录了原来的桌面会话"
+        } else {
+            "还没有 B2 凭据，请先在设置页里填写"
+        };
+        return Err(SyncError::Config(hint.into()));
     }
 
     Ok(())

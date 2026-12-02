@@ -1,9 +1,6 @@
 //! Credentials in a file, sealed with a password the user chooses.
 //!
-//! This is the fallback for machines that have no OS keyring: a session that
-//! never started one (niri, sway, a container), and — once the Windows port
-//! lands — any system where the platform store is unavailable. On Windows the
-//! Credential Manager is always there, so this file is for everywhere else.
+//! 用户主动选择后启用，文件不依赖桌面会话。
 //!
 //! Rules it follows, and why:
 //!   * **The password is the user's.** We never generate one: a password the
@@ -16,9 +13,7 @@
 //!   * **The header is authenticated.** Version and KDF parameters are fed in
 //!     as associated data, so an attacker cannot quietly downgrade the work
 //!     factor to make guessing cheaper.
-//!   * **Losing the password loses the file.** That is the honest consequence
-//!     of encrypting at rest, and the reason this is a *fallback*: wherever a
-//!     real keyring exists, we use it instead.
+//!   * **Losing the password loses access to the file.** It cannot be recovered.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -234,7 +229,7 @@ impl EncryptedFile {
             }
         })?;
         let envelope: Envelope = serde_json::from_slice(&raw)
-            .map_err(|e| SecretError::Crypto(format!("凭据文件解析失败: {e}")))?;
+            .map_err(|_| SecretError::Crypto("凭据文件解析失败".into()))?;
         if envelope.version != FORMAT_VERSION {
             return Err(SecretError::Crypto(format!(
                 "凭据文件版本是 {}，这个版本的程序只认识 {FORMAT_VERSION}",
@@ -332,7 +327,7 @@ fn encode_entries(entries: &[(SecretKey, String)]) -> Vec<u8> {
 
 fn decode_entries(plain: &[u8]) -> Result<Vec<(SecretKey, String)>, SecretError> {
     let map: std::collections::BTreeMap<String, String> = serde_json::from_slice(plain)
-        .map_err(|e| SecretError::Crypto(format!("凭据内容解析失败: {e}")))?;
+        .map_err(|_| SecretError::Crypto("凭据内容解析失败".into()))?;
     Ok(map
         .into_iter()
         .filter_map(|(account, value)| {

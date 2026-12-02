@@ -1,0 +1,55 @@
+import { Tokens } from "../theme.slint";
+import { Divider } from "../widgets/base.slint";
+import { AccentButton, StdButton } from "../widgets/buttons.slint";
+import { CardRow, Group } from "../widgets/card.slint";
+import { TextField } from "../widgets/controls.slint";
+
+export global GamescopePathState {
+    in-out property <string> path;
+    in property <bool> available;
+    in property <string> message;
+    in property <bool> message-ok: true;
+    callback path-changed(string);
+    callback set-path(bool);
+}
+
+export component GamescopePathSettings inherits Group {
+    CardRow {
+        title: "gamescope 路径";
+        description: "填写可执行文件或所在目录的绝对路径。留空按顺序查找：Kotori 程序同目录 → PATH → 常见安装目录。保存后从下次启动生效。";
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: center;
+            TextField {
+                field-width: 280px;
+                placeholder: "留空即自动查找";
+                text <=> GamescopePathState.path;
+                edited(text) => { GamescopePathState.path-changed(text); }
+            }
+            AccentButton {
+                label: "保存";
+                button-width: 68px;
+                button-enabled: GamescopePathState.available;
+                clicked => { GamescopePathState.set-path(false); }
+            }
+            StdButton {
+                label: "恢复自动";
+                button-width: 82px;
+                button-enabled: GamescopePathState.available;
+                clicked => { GamescopePathState.set-path(true); }
+            }
+        }
+    }
+    if GamescopePathState.message != "" : VerticalLayout {
+        Divider { }
+        VerticalLayout {
+            padding: 12px;
+            Text {
+                text: GamescopePathState.message;
+                font-size: 12px;
+                color: GamescopePathState.message-ok ? Tokens.ok : Tokens.danger;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
