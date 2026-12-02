@@ -245,8 +245,7 @@ async fn status_never_returns_a_secret_value() {
 
 #[tokio::test]
 async fn status_explains_what_is_missing_instead_of_failing() {
-    let fake = FakeTool::new("status-missing");
-    let value = call(&daemon(fake.keyring()), "sync.status", "").await;
+    let value = call(&daemon(Keyring::memory()), "sync.status", "").await;
     assert_eq!(value["result"]["ready"], false);
     assert!(
         value["result"]["problem"]
