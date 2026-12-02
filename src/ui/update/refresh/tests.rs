@@ -11,32 +11,26 @@ fn ready_app() -> App {
     app
 }
 
-fn revisions(config: u64) -> UiRevisions {
-    UiRevisions {
-        instance: "daemon-a".into(),
-        config,
-        ..Default::default()
-    }
-}
-
 #[test]
-fn polling_reloads_only_changed_libraries_and_rejects_superseded_reads() {
+fn entering_the_library_reads_once_and_discards_an_older_reply() {
     let mut app = ready_app();
+    app.update(Message::TabChanged(Tab::Add));
     assert_eq!(
-        app.refresh_from_status(Some(revisions(1)), false)
+        app.update(Message::TabChanged(Tab::Games))
             .into_effects()
             .len(),
-        1
-    );
+        2
+    ); // 状态 + 游戏库
     let old_request = app.refresh.library_generation;
     assert!(
-        app.refresh_from_status(Some(revisions(1)), false)
+        app.update(Message::TabChanged(Tab::Games))
             .into_effects()
             .is_empty()
     );
-
-    app.read_library(true);
+    app.update(Message::TabChanged(Tab::Add));
+    app.update(Message::TabChanged(Tab::Games));
     let latest = app.refresh.library_generation;
+    assert_ne!(latest, old_request);
     app.library_read(
         latest,
         Ok(vec![UiGame {
@@ -46,21 +40,6 @@ fn polling_reloads_only_changed_libraries_and_rejects_superseded_reads() {
     );
     app.library_read(old_request, Ok(vec![ui_game()]));
     assert_eq!(app.games[0].id, "new");
-    assert!(
-        app.refresh_from_status(Some(revisions(1)), false)
-            .into_effects()
-            .is_empty()
-    );
-
-    assert_eq!(
-        app.refresh_from_status(Some(revisions(2)), false)
-            .into_effects()
-            .len(),
-        1
-    );
-    let request = app.refresh.library_generation;
-    app.library_read(request, Ok(vec![]));
-    assert!(app.games.is_empty());
 }
 
 #[test]
@@ -115,42 +94,30 @@ fn deleting_a_game_elsewhere_does_not_discard_unsaved_input_or_inflight_save() {
 #[test]
 fn sync_refresh_preserves_draft_and_credentials_and_drops_pre_save_reply() {
     let mut app = ready_app();
-    app.tab = Tab::Sync;
     app.update(Message::SyncField(SyncField::Bucket, "draft".into()));
     app.sync_form.master_password = "typing".into();
     app.sync_form.confirm_master_delete = true;
-    app.refresh.revisions = Some(revisions(0));
-    app.refresh_visible();
-    let active = app.refresh.visible_pending.unwrap();
-    let stamp = || VisibleStamp {
-        target: VisibleTarget::Sync,
-        revisions: Some(revisions(0)),
-        view_generation: 0,
-        manual: 0,
-        detail_status_revision: 0,
-    };
-    app.visible_read(VisibleRead {
-        request: active,
-        activity: app.activity_generation,
-        stamp: stamp(),
-        data: VisibleData::Sync(Ok(sync_status_fixture())),
-    });
+    app.update(Message::TabChanged(Tab::Sync));
+    app.update(Message::SyncStatusRead(
+        app.refresh.sync_generation,
+        app.activity_generation,
+        Box::new(Ok(sync_status_fixture())),
+    ));
     assert!(app.sync_status.is_some());
     assert_eq!(app.sync_form.bucket, "draft");
     assert_eq!(app.sync_form.master_password, "typing");
     assert!(app.sync_form.confirm_master_delete);
 
-    app.refresh.visible_stamp = None;
-    app.refresh_visible();
-    let active = app.refresh.visible_pending.unwrap();
+    app.update(Message::TabChanged(Tab::Add));
+    app.update(Message::TabChanged(Tab::Sync));
+    let active = app.refresh.sync_generation;
     let activity = app.activity_generation;
     app.update(Message::SyncToggleEnabled(true));
-    app.visible_read(VisibleRead {
-        request: active,
+    app.update(Message::SyncStatusRead(
+        active,
         activity,
-        stamp: stamp(),
-        data: VisibleData::Sync(Ok(sync_status_fixture())),
-    });
+        Box::new(Ok(sync_status_fixture())),
+    ));
     assert!(app.sync_form.enabled);
     assert!(app.sync_form.busy);
     assert_eq!(app.sync_form.bucket, "draft");
@@ -214,26 +181,18 @@ fn a_refresh_for_the_previous_game_cannot_update_the_new_selection() {
         id: "other".into(),
         ..ui_game()
     });
-    app.refresh.revisions = Some(revisions(0));
     app.update(Message::GameSelected("demo".into()));
-    app.sync_banner.loading = false;
-    app.refresh_visible();
-    let request = app.refresh.visible_pending.unwrap();
-    let stamp = app.visible_stamp(VisibleTarget::Detail("demo".into()));
+    let request = app.refresh.view_generation;
 
     app.update(Message::GameSelected("other".into()));
-    app.visible_read(VisibleRead {
+    app.update(Message::DetailSyncLoaded(
         request,
-        activity: app.activity_generation,
-        stamp,
-        data: VisibleData::Detail(
-            Ok(SyncGameRow {
-                id: "demo".into(),
-                ..Default::default()
-            }),
-            Err("旧回包".into()),
-        ),
-    });
+        "demo".into(),
+        Ok(SyncGameRow {
+            id: "demo".into(),
+            ..Default::default()
+        }),
+    ));
     assert_eq!(app.selected.as_deref(), Some("other"));
     assert!(app.detail_sync_row.is_none());
     assert_eq!(app.sync_banner.game_id, "other");

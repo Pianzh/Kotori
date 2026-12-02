@@ -17,10 +17,9 @@ use tokio::sync::{RwLock, broadcast};
 use crate::util::executor::find_binary;
 
 use super::{ActionOutcome, AppliedAction, ApplyError, describe, wants};
+use crate::scale::args::build_gamescope_launch_args;
 use crate::scale::x11::{GamescopeDisplay, Settings};
-use crate::scale::{
-    LaunchSpec, ScaleAction, ScaleSession, SessionEvent, SessionKind, build_gamescope_args,
-};
+use crate::scale::{LaunchSpec, ScaleAction, ScaleSession, SessionEvent, SessionKind};
 
 /// How many lifecycle events may queue up before slow subscribers miss one.
 ///
@@ -77,7 +76,8 @@ impl GamescopeScaleEngine {
         let mut game_cmd = vec![self.wine_path.clone(), spec.exe.to_string()];
         game_cmd.extend(spec.args.iter().cloned());
 
-        build_gamescope_args(spec.profile, screen, &game_cmd)
+        let preference = spec.environment.and_then(|env| env.gamescope_preference());
+        build_gamescope_launch_args(spec.profile, screen, &game_cmd, preference)
     }
 
     /// The settings gamescope is actually running with, as far as anyone can tell.

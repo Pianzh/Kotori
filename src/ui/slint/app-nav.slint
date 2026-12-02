@@ -5,16 +5,13 @@
 
 import { Tokens } from "theme.slint";
 import { Gap, NavItem } from "widgets/base.slint";
-import { StdButton } from "widgets/buttons.slint";
 
 export component AppNav inherits Rectangle {
     in property <int> tab: 0;
     in property <int> connection-state: 0;
     in property <string> connection-label: "";
-    in property <bool> can-reconnect: false;
 
     callback tab-changed(int);
-    callback refresh();
 
                 width: 252px;
                 background: #00000000;
@@ -82,11 +79,6 @@ export component AppNav inherits Rectangle {
                             vertical-alignment: center;
                             horizontal-stretch: 1;
                             overflow: elide;
-                        }
-                        StdButton {
-                            label: can-reconnect ? "重连" : "刷新";
-                            button-width: 62px;
-                            clicked => { root.refresh(); }
                         }
                     }
                 }

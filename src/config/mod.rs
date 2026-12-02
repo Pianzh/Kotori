@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -6,12 +6,14 @@ use serde::{Deserialize, Serialize};
 mod root_save;
 pub use root_save::{RootSaveRule, normalize_root_save_rules};
 pub(crate) use root_save::{split_name, valid_root_file_path};
+mod launch;
 mod locations;
 mod lock;
 mod paths;
 mod profile;
 mod sync;
 
+pub use launch::EnvironmentOverride;
 pub use lock::ConfigLock;
 
 // Only what the rest of the crate actually names. Everything else stays reachable
@@ -82,6 +84,12 @@ pub struct LaunchConfig {
     /// Linux gamescope executable or its directory. None lets Kotori locate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gamescope_path: Option<PathBuf>,
+    /// 本机 GPU 的设备 ID。空值沿用系统与驱动的选择。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<String>,
+    /// 仅覆盖实际启动的进程及其后代。缺项表示继承。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment: BTreeMap<String, EnvironmentOverride>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

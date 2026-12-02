@@ -1,5 +1,6 @@
 //! 隔离的真 daemon、具备超时的跨平台 RPC，以及失败现场保存。
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -19,6 +20,7 @@ impl Drop for ChildGuard {
 
 pub struct Fixture {
     pub dir: PathBuf,
+    pub daemon_env: Vec<(&'static str, OsString)>,
     endpoint: PathBuf,
     child: Option<ChildGuard>,
 }
@@ -81,6 +83,7 @@ impl Fixture {
         ));
         Self {
             dir,
+            daemon_env: Vec::new(),
             endpoint,
             child: None,
         }
@@ -126,6 +129,7 @@ impl Fixture {
             .env("KOTORI_OUTPUT_RESOLUTION", "1920x1080")
             .env("KOTORI_WINESERVER", self.dir.join("no-wineserver"))
             .env_remove("WINEPREFIX")
+            .envs(self.daemon_env.iter().map(|(key, value)| (*key, value)))
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log);

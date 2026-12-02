@@ -95,7 +95,6 @@ pub(super) fn install_callbacks(window: &AppWindow) {
     super::log_viewer::install(window);
     // ── 外壳 ──────────────────────────────────────────────────────────────
     window.on_tab_changed(|index| dispatch(Message::TabChanged(tab_at(index))));
-    window.on_refresh(|| dispatch(Message::Refresh));
 
     // ── 游戏库 ────────────────────────────────────────────────────────────
     window.on_search_changed(|text| dispatch(Message::SearchChanged(one_line(&text))));
@@ -362,6 +361,18 @@ pub(super) fn install_callbacks(window: &AppWindow) {
     let gamescope = window.global::<GamescopePathState>();
     gamescope.on_path_changed(|text| dispatch(Message::GamescopePathChanged(one_line(&text))));
     gamescope.on_set_path(|automatic| dispatch(Message::SetGamescopePath(automatic)));
+    let graphics = window.global::<GraphicsBoard>();
+    graphics.on_reload(|| dispatch(Message::GraphicsReload));
+    graphics.on_save_gpu(|id| dispatch(Message::GraphicsGpu(id.to_string())));
+    graphics.on_save_variable(|name, mode, value| {
+        dispatch(Message::GraphicsVariable(
+            name.to_string(),
+            mode.to_string(),
+            value.to_string(),
+        ));
+    });
+    graphics.on_reveal(|name| dispatch(Message::GraphicsReveal(name.to_string())));
+    graphics.on_matches_name(|name, query| name.to_lowercase().contains(&query.to_lowercase()));
     // 「重新检查」只是让 daemon 再探一遍;探测本身在 `crate::platform`。
     window.on_env_reload(|| dispatch(Message::EnvironmentReload));
     window.on_config_source_picked(|portable| dispatch(Message::ConfigSourcePicked(portable)));

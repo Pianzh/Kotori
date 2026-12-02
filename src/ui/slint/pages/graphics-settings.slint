@@ -1,0 +1,208 @@
+import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Tokens } from "../theme.slint";
+import { Divider } from "../widgets/base.slint";
+import { AccentButton, StdButton } from "../widgets/buttons.slint";
+import { Group } from "../widgets/card.slint";
+import { GraphicsBoard, GraphicsVariableRow } from "../state/graphics-board.slint";
+import { GraphicsEditor } from "graphics-editor.slint";
+
+component GraphicsValueLine inherits Text {
+    font-size: 12px;
+    color: Tokens.text-2;
+    wrap: char-wrap;
+}
+
+component GraphicsGpuSettings inherits VerticalLayout {
+    in property <bool> can-write;
+    private property <int> saved-index: GraphicsBoard.gpu-index;
+    private property <[string]> device-ids: GraphicsBoard.device-ids;
+    changed saved-index => { gpu-choice.current-index = root.saved-index; }
+    changed device-ids => { gpu-choice.current-index = root.saved-index; }
+
+    padding: 16px;
+    spacing: 8px;
+    Text { text: "启动显卡（gamescope / Wine 直启）"; font-size: 14px; font-weight: 600; color: Tokens.text; }
+    GraphicsValueLine {
+        text: "支持 gamescope 的设备会作为 gamescope 的首选。Wine 直启在支持时传递驱动偏好，游戏可能选用其他显卡。";
+    }
+    GraphicsValueLine {
+        text: "手动保存的环境变量覆盖优先。如果它隐藏了所选显卡，显卡偏好就无法使用该设备。";
+    }
+    if GraphicsBoard.gpu-missing : GraphicsValueLine {
+        text: "已保存的显卡当前不可用。可选择另一块显卡，或保存为「跟随系统」。";
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        gpu-choice := ComboBox {
+            accessible-label: "启动显卡（gamescope / Wine 直启）";
+            model: GraphicsBoard.device-labels;
+            current-index: root.saved-index;
+            enabled: root.can-write;
+            horizontal-stretch: 1;
+        }
+        AccentButton {
+            label: "保存显卡";
+            button-width: 96px;
+            button-enabled: root.can-write && gpu-choice.current-index >= 0
+                && gpu-choice.current-index != root.saved-index
+                && GraphicsBoard.device-writable[gpu-choice.current-index];
+            clicked => { GraphicsBoard.save-gpu(root.device-ids[gpu-choice.current-index]); }
+        }
+    }
+}
+
+component GraphicsEnvironmentRow inherits VerticalLayout {
+    in property <GraphicsVariableRow> entry;
+    in property <bool> can-write;
+    private property <bool> revealed: root.entry.name == GraphicsBoard.revealed.name;
+    callback edit(string, string, bool, bool);
+    callback hide();
+
+    Divider { }
+    HorizontalLayout {
+        padding: 10px;
+        spacing: 8px;
+        VerticalLayout {
+            spacing: 3px;
+            horizontal-stretch: 1;
+            Text {
+                text: root.entry.name;
+                font-size: 13px;
+                font-weight: 600;
+                color: Tokens.text;
+                wrap: char-wrap;
+            }
+            GraphicsValueLine {
+                text: "守护进程：" + (root.revealed ? GraphicsBoard.revealed.inherited : root.entry.inherited);
+            }
+            GraphicsValueLine {
+                text: "游戏启动（" + root.entry.mode-label + "）：" + (root.revealed ? GraphicsBoard.revealed.effective : root.entry.effective);
+            }
+            if root.entry.owner-note != "" : GraphicsValueLine { text: root.entry.owner-note; }
+        }
+        if root.entry.sensitive : StdButton {
+            label: root.revealed ? "隐藏" : "查看值";
+            button-width: 76px;
+            button-enabled: root.revealed || root.can-write;
+            clicked => {
+                if root.revealed { root.hide(); }
+                else { GraphicsBoard.reveal(root.entry.name); }
+            }
+        }
+        if root.entry.editable : edit-variable := StdButton {
+            label: "编辑";
+            button-width: 68px;
+            button-enabled: root.can-write;
+            clicked => {
+                root.edit(root.entry.name, root.revealed ? GraphicsBoard.revealed.edit-value : root.entry.edit-value,
+                    root.entry.sensitive, root.entry.sensitive && !root.revealed);
+            }
+        }
+    }
+}
+
+component GraphicsEnvironmentPanel inherits VerticalLayout {
+    in property <bool> can-write;
+    in property <bool> is-windows;
+    callback editing();
+    private property <length> list-offset;
+
+    padding: 16px;
+    spacing: 8px;
+    Text {
+        text: "每次只保存当前变量，改动从下次启动游戏生效。覆盖值会写入 config.toml，请勿填入需要加密保管的凭据。";
+        font-size: 12px;
+        color: Tokens.text-3;
+        wrap: word-wrap;
+    }
+    if !root.is-windows : GraphicsValueLine {
+        text: "下方预览以 gamescope 启动为准。";
+    }
+    editor := GraphicsEditor { can-save: root.can-write; }
+    variable-search := LineEdit {
+        accessible-label: "按变量名筛选";
+        placeholder-text: "按变量名筛选";
+        edited => { root.list-offset = 0px; }
+    }
+    if GraphicsBoard.variables.length == 0 : GraphicsValueLine {
+        text: "暂无环境变量。";
+    }
+    if GraphicsBoard.variables.length > 0 : environment-list := ScrollView {
+        height: 288px;
+        horizontal-stretch: 1;
+        viewport-width: self.visible-width;
+        viewport-y <=> root.list-offset;
+        VerticalLayout {
+            for row in GraphicsBoard.variables : VerticalLayout {
+                if variable-search.text == "" || GraphicsBoard.matches-name(row.name, variable-search.text) : GraphicsEnvironmentRow {
+                    entry: row;
+                    can-write: root.can-write;
+                    edit(name, value, sensitive, hidden) => {
+                        editor.edit(name, value, sensitive, hidden);
+                        root.editing();
+                    }
+                    hide => {
+                        editor.clear-value();
+                        GraphicsBoard.reveal("");
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component GraphicsSettings inherits Group {
+    in property <bool> is-windows;
+    callback editing();
+
+    private property <bool> can-write: GraphicsBoard.available && !GraphicsBoard.loading && !GraphicsBoard.busy;
+    private property <bool> environment-open: false;
+
+    if !root.is-windows : GraphicsGpuSettings { can-write: root.can-write; }
+    if !root.is-windows : Divider { }
+    VerticalLayout {
+        padding: 16px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "守护进程环境变量（\{GraphicsBoard.variables.length} 项）";
+                font-size: 14px;
+                font-weight: 600;
+                color: Tokens.text;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                wrap: word-wrap;
+            }
+            environment-toggle := StdButton {
+                label: root.environment-open ? "收起环境变量" : "显示环境变量";
+                button-width: 116px;
+                clicked => {
+                    root.environment-open = !root.environment-open;
+                    if !root.environment-open { GraphicsBoard.reveal(""); }
+                }
+            }
+            environment-reload := StdButton {
+                label: "重新读取";
+                button-width: 96px;
+                button-enabled: root.can-write;
+                clicked => { GraphicsBoard.reload(); }
+            }
+        }
+        if GraphicsBoard.loading || GraphicsBoard.busy || GraphicsBoard.connection-message != "" : GraphicsValueLine {
+            text: GraphicsBoard.connection-message != "" ? GraphicsBoard.connection-message
+                : GraphicsBoard.busy ? "正在保存启动设置…" : "正在读取启动环境…";
+        }
+        if GraphicsBoard.error != "" : Text {
+            text: "操作失败：" + GraphicsBoard.error;
+            font-size: 12px;
+            color: Tokens.danger;
+            wrap: char-wrap;
+        }
+    }
+    if root.environment-open : GraphicsEnvironmentPanel {
+        can-write: root.can-write;
+        is-windows: root.is-windows;
+        editing => { root.editing(); }
+    }
+}

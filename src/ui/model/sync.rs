@@ -108,8 +108,6 @@ pub struct SyncStatus {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub(in crate::ui) struct BackgroundSyncStatus {
     pub running: bool,
-    #[serde(default)]
-    pub revision: u64,
     pub issues: Vec<BackgroundSyncIssue>,
 }
 
@@ -363,7 +361,6 @@ impl SyncForm {
     /// actually consumed them (`SyncCredentialsSaved`).
     pub(in crate::ui) fn apply(&mut self, _status: &SyncStatus, settings: &Value) {
         self.loaded = true;
-        self.confirm_master_delete = false;
         if !self.busy {
             self.enabled = settings["enabled"].as_bool().unwrap_or(false);
             self.engine = engine_field(settings);

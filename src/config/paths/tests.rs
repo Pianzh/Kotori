@@ -5,6 +5,46 @@
 
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn environment_config_replacement_is_private_and_never_widens_permissions() {
+    use crate::config::EnvironmentOverride;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = test_scratch("config-env-mode");
+    let path = dir.join("config.toml");
+    let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    save_to(&path, &Config::default()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let unrelated = dir.join("unrelated");
+    std::fs::write(&unrelated, "leave untouched").unwrap();
+    symlink(&unrelated, path.with_extension("toml.tmp")).unwrap();
+
+    let mut config = Config::default();
+    config.launch.environment.insert(
+        "TEST_TOKEN".into(),
+        EnvironmentOverride::Set("test-only".into()),
+    );
+    save_to(&path, &config).unwrap();
+    assert_eq!(mode() & !0o600, 0);
+    assert_eq!(
+        load_at(&path).unwrap().launch.environment,
+        config.launch.environment
+    );
+    assert_eq!(
+        std::fs::read_to_string(&unrelated).unwrap(),
+        "leave untouched"
+    );
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    save_to(&path, &config).unwrap();
+    assert_eq!(mode() & !0o400, 0);
+    config.launch.environment.clear();
+    save_to(&path, &config).unwrap();
+    assert_eq!(mode() & !0o400, 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// 便携配置的数据目录就是配置目录旁边的 `data/` —— 索引缓存、kopia 的本地
 /// 仓库记录、daemon.lock 全在里面,不跟着走的话"整个目录拷走"带走的只是一半
 /// (BUG-27)。
@@ -186,13 +226,15 @@ fn no_exe_information_falls_back_to_the_default() {
 fn a_malformed_config_is_backed_up_and_reported_by_load_at() {
     let dir = test_scratch("config-corrupt-load-at");
     let path = dir.join("config.toml");
-    let broken = "this is not = valid toml {{{";
+    let broken = "[launch.environment]\nTEST = 'sensitive fixture' {{";
     std::fs::write(&path, broken).unwrap();
 
     // ⚠ 绝不回退默认配置:那是"成功地给出一份空库",调用方与用户都以为一切正常
     // (退出码 0、"No games configured."),而游戏库其实已经不见了。
     let error = load_at(&path).expect_err("解析失败必须如实报错");
     assert!(error.to_string().contains("解析失败"), "{error}");
+    assert!(error.to_string().contains("第 2 行"));
+    assert!(!error.to_string().contains("sensitive fixture"));
 
     let backup = path.with_extension("toml.corrupt");
     assert!(backup.is_file(), "坏配置要留一份备份");

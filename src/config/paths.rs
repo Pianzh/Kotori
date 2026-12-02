@@ -260,9 +260,18 @@ pub fn load_at(path: &Path) -> anyhow::Result<Config> {
                 Some(backup) => format!("已备份到 {}", backup.display()),
                 None => "备份也没成功".to_string(),
             };
-            tracing::error!("配置解析失败（{where_to}，原文件没动）: {err}");
+            // TOML 的 Display 会把出错那一行原样打印，可能正好是一个环境变量值。
+            let location = err.span().map_or(String::new(), |span| {
+                let line = content.as_bytes()[..span.start]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                format!("，请检查第 {line} 行")
+            });
+            tracing::error!("配置解析失败（{where_to}，原文件没动）{location}");
             Err(anyhow::anyhow!(
-                "配置解析失败（{where_to}）: {err}\n原文件没有改动 —— 改好它，或者把它删掉重新开始。"
+                "配置解析失败（{where_to}）{location}\n原文件没有改动 —— 改好它，或者把它删掉重新开始。"
             ))
         }
     }
@@ -298,11 +307,11 @@ fn backup_corrupt(path: &Path, content: &str) -> Option<PathBuf> {
 #[cfg(test)]
 pub fn load_from(path: &Path) -> anyhow::Result<Config> {
     let content = std::fs::read_to_string(path)?;
-    parse_config(&content)
+    Ok(parse_config(&content)?)
 }
 
 /// 解析一段配置文本（严格：没有回退）。
-fn parse_config(content: &str) -> anyhow::Result<Config> {
+fn parse_config(content: &str) -> Result<Config, toml::de::Error> {
     let mut config: Config = toml::from_str(content)?;
     config.normalize();
     Ok(config)
@@ -324,17 +333,42 @@ pub fn save_to(path: &Path, config: &Config) -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let content = toml::to_string_pretty(config)?;
-    let tmp = path.with_extension("toml.tmp");
-    let mut file = std::fs::File::create(&tmp)?;
-    std::io::Write::write_all(&mut file, content.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    // 沿用原文件的权限（原件可能是 0600，新建的文件会退回默认值）。
-    if let Ok(metadata) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&tmp, metadata.permissions());
+    let tmp = path.with_extension(format!("toml.{}.tmp", uuid::Uuid::new_v4()));
+    let permissions = match std::fs::metadata(path) {
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // 环境值可能是凭据：在写入第一个字节前限制权限，同时保留已有的更严格权限。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let old = permissions.as_ref().map_or(0o666, PermissionsExt::mode);
+        let allowed = if config.launch.environment.is_empty() {
+            0o777
+        } else {
+            0o600
+        };
+        options.mode(old & allowed);
     }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let mut file = options.open(&tmp)?;
+    let write_result = (|| -> std::io::Result<()> {
+        std::io::Write::write_all(&mut file, content.as_bytes())?;
+        if let Some(permissions) = permissions
+            && (!cfg!(unix) || config.launch.environment.is_empty())
+        {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()
+    })();
+    drop(file);
+    let result = write_result.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.map_err(Into::into)
 }
 
 /// 测试用的唯一临时目录。**给整个 crate 的测试用**(`config::test_scratch`):

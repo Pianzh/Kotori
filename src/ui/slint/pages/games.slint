@@ -7,7 +7,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "../theme.slint";
 import { Ico, RevealItem } from "../widgets/base.slint";
 import { TextField } from "../widgets/controls.slint";
-import { AccentButton, StdButton } from "../widgets/buttons.slint";
+import { AccentButton } from "../widgets/buttons.slint";
 import { GameItem } from "../types.slint";
 
 component GameRow inherits Rectangle {
@@ -112,12 +112,10 @@ export component GamesPage inherits ScrollView {
     in property <string> subtitle;
     // 空列表 / 没有搜索结果时要说的话;空串表示不必说。
     in property <string> empty;
-    in property <bool> loading: false;
     in-out property <string> search: "";
     in-out property <bool> revealed: false;
 
     callback search-changed(string);
-    callback refresh();
     callback open-game(string);
     callback toggle-run(string);
 
@@ -147,15 +145,6 @@ export component GamesPage inherits ScrollView {
                         text: root.subtitle;
                         font-size: 14px;
                         color: Tokens.text-3;
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    StdButton {
-                        label: root.loading ? "加载中…" : "刷新";
-                        button-width: 84px;
-                        button-enabled: !root.loading;
-                        clicked => { root.refresh(); }
                     }
                 }
             }

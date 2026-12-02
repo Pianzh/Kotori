@@ -11,7 +11,11 @@ pub(super) fn push_cloud(ui: &mut Ui) {
     let board = ui.window.global::<CloudBoard>();
 
     push_bool(board.get_indexed(), cloud.indexed, |v| board.set_indexed(v));
-    push_bool(board.get_loading(), cloud.loading, |v| board.set_loading(v));
+    push_bool(
+        board.get_loading(),
+        cloud.loading || cloud.cache_loading,
+        |v| board.set_loading(v),
+    );
     push_bool(board.get_scanning(), cloud.scanning, |v| {
         board.set_scanning(v)
     });

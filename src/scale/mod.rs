@@ -85,6 +85,8 @@ pub struct LaunchSpec<'a> {
     /// Machine-wide gamescope override, read anew for each launch.
     #[cfg(unix)]
     pub gamescope_path: Option<&'a Path>,
+    /// 启动子进程环境；纯观测不启动任何程序。
+    pub environment: Option<&'a crate::graphics::LaunchEnvironment>,
     /// Scaling to apply to this launch.
     pub profile: &'a ScaleProfile,
     /// Process whose lifetime defines the session. Needed to make a session

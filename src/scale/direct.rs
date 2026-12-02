@@ -260,7 +260,7 @@ pub(super) async fn start_direct_session(
 /// Windows = `<exe> <args>`(kotori 在那边不经过 wine)。wine 缺失由调用方先查。
 fn build_command(spec: &LaunchSpec<'_>, cwd: &Path) -> Command {
     #[cfg(unix)]
-    {
+    let mut command = {
         let wine = find_binary("wine")
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| "wine".to_string());
@@ -270,13 +270,17 @@ fn build_command(spec: &LaunchSpec<'_>, cwd: &Path) -> Command {
             command.env("WINEPREFIX", prefix);
         }
         command
-    }
+    };
     #[cfg(windows)]
-    {
+    let mut command = {
         let mut command = Command::new(spec.exe);
         command.args(spec.args).current_dir(cwd);
         command
+    };
+    if let Some(environment) = spec.environment {
+        environment.apply(&mut command);
     }
+    command
 }
 
 #[cfg(unix)]
@@ -381,4 +385,58 @@ fn spawn_watch_task(
             kind: SessionKind::Ended,
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{EnvironmentOverride, LaunchConfig, ScaleProfile};
+    use crate::graphics::LaunchEnvironment;
+
+    #[test]
+    fn direct_launch_applies_environment_to_the_actual_platform_command() {
+        let config = LaunchConfig {
+            environment: [
+                (
+                    "KOTORI_TEST_SET".into(),
+                    EnvironmentOverride::Set("direct".into()),
+                ),
+                ("KOTORI_TEST_UNSET".into(), EnvironmentOverride::Unset),
+            ]
+            .into(),
+            ..LaunchConfig::default()
+        };
+        let environment = LaunchEnvironment::prepare(&config, true, &[]).unwrap();
+        let profile = ScaleProfile::default_for();
+        let spec = LaunchSpec {
+            #[cfg(unix)]
+            launch_log: None,
+            game_id: "test",
+            exe: "game.exe",
+            args: &[],
+            game_dir: Path::new("."),
+            wine_prefix: Some(Path::new("/test-prefix")),
+            #[cfg(unix)]
+            gamescope_path: None,
+            environment: Some(&environment),
+            profile: &profile,
+            process_name: None,
+            watch_only: false,
+            direct_launch: true,
+        };
+        let command = build_command(&spec, spec.game_dir);
+        let env: HashMap<_, _> = command.as_std().get_envs().collect();
+        assert_eq!(
+            env[std::ffi::OsStr::new("KOTORI_TEST_SET")],
+            Some(std::ffi::OsStr::new("direct"))
+        );
+        assert_eq!(env[std::ffi::OsStr::new("KOTORI_TEST_UNSET")], None);
+        #[cfg(unix)]
+        assert_eq!(
+            env[std::ffi::OsStr::new("WINEPREFIX")],
+            Some(std::ffi::OsStr::new("/test-prefix"))
+        );
+        #[cfg(windows)]
+        assert_eq!(command.as_std().get_program(), "game.exe");
+    }
 }

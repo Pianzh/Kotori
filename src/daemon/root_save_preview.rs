@@ -247,7 +247,10 @@ mod tests {
             "{rejected}"
         );
 
-        fs::create_dir(config_path.with_extension("toml.tmp")).unwrap();
+        // 阻止最终的原子替换，不依赖临时文件的名称；移开原配置以便核对内容。
+        let original = config_path.with_extension("original");
+        fs::rename(&config_path, &original).unwrap();
+        fs::create_dir(&config_path).unwrap();
         let failed = call(
             &daemon,
             "game.update",
@@ -266,7 +269,8 @@ mod tests {
                 .contains("保存配置失败"),
             "{failed}"
         );
-        assert_eq!(fs::read(&config_path).unwrap(), saved);
+        assert!(config_path.is_dir());
+        assert_eq!(fs::read(&original).unwrap(), saved);
         assert_eq!(call(&daemon, "game.list", json!({})).await, before);
         let _ = fs::remove_dir_all(root);
     }

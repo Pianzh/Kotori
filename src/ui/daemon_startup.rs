@@ -46,6 +46,29 @@ impl App {
         Task::perform(connect(socket, paused), Message::DaemonStartupFinished)
     }
 
+    /// 只有尚待连接或换代的服务才安排下一次握手，成功、暂停、失败都会结束重试。
+    pub(super) fn retry_daemon_startup(&mut self) -> Task<Message> {
+        if self.daemon_paused
+            || !matches!(
+                self.daemon_startup,
+                StartupState::Pending | StartupState::Deferred
+            )
+        {
+            return Task::none();
+        }
+        self.retry_attempts = self.retry_attempts.saturating_add(1);
+        if self.retry_attempts > MAX_AUTO_RETRIES {
+            if self.daemon_startup == StartupState::Deferred {
+                self.service_msg = Some(FormMsg::ok("后台服务仍未就绪，稍后可切换页面重试"));
+            }
+            return Task::none();
+        }
+        let delay = retry_delay(self.retry_attempts);
+        Task::perform(async move { tokio::time::sleep(delay).await }, |_| {
+            Message::DaemonStartupRequested
+        })
+    }
+
     pub(super) fn set_daemon_paused(&mut self, paused: bool) {
         self.daemon_paused = paused;
         self.startup_paused.store(paused, Ordering::Release);
@@ -93,7 +116,11 @@ impl App {
                 self.daemon_startup = StartupState::Ready;
                 self.service_msg = manual.then(|| FormMsg::ok("后台服务已启动"));
                 let initial = self.update(Message::GamesLoaded(Ok(games)));
-                let tab_data = self.load_tab_data();
+                let tab_data = if self.tab == Tab::Games {
+                    Task::none() // 握手已经在同一连接上读过游戏库。
+                } else {
+                    self.load_tab_data()
+                };
                 let wine = if matches!(self.tab, Tab::Settings | Tab::Sync) {
                     Task::none()
                 } else {
@@ -104,15 +131,15 @@ impl App {
             Ok(StartupOutcome::Deferred(reason)) => {
                 self.daemon_startup = StartupState::Deferred;
                 self.service_msg = Some(FormMsg::ok(reason));
-                Task::none()
+                self.retry_daemon_startup()
             }
             Ok(StartupOutcome::Busy) => {
                 self.daemon_startup = StartupState::Deferred;
                 self.daemon_connected = Some(true);
                 self.service_msg = Some(FormMsg::ok(
-                    "旧后台服务正在运行游戏或同步存档，空闲后会自动升级",
+                    "旧后台服务正在运行游戏或同步存档，稍后重试升级",
                 ));
-                Task::none()
+                self.retry_daemon_startup()
             }
             Err(error) => {
                 // 等待空闲可以反复观察；已经失败的关停或启动只能由用户再尝试。

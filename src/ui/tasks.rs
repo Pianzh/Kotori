@@ -83,8 +83,7 @@ pub(super) async fn load_wine_status() -> Result<WineStatus, String> {
 
 /// 设置页「环境检查」:让 daemon 去探一遍依赖(`env.report`)。
 ///
-/// 只在设置页被打开和用户点「重新检查」时问 —— 那一步会真去跑几个 `--version`、
-/// 建一次 portal 代理、问一次密钥环,不能跟着每 3 秒的状态轮询一起跑。
+/// 首次查看设置或要求重新检查时才探测，普通切页复用已有报告。
 pub(super) async fn load_environment(socket: &Path) -> Result<Environment, String> {
     let value = crate::rpc::call(socket, "env.report", None).await?;
     Ok(parse_environment(&value))
@@ -102,17 +101,8 @@ pub(crate) struct DaemonStatus {
     pub(super) background_auto_sync: Option<bool>,
     pub(super) background_sync: BackgroundSyncStatus,
     pub(super) protocol_revision: Option<u64>,
-    pub(super) ui_revisions: Option<UiRevisions>,
     pub(super) wine_prefix: Option<Option<String>>,
     pub(super) gamescope_path: Option<Option<String>>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
-pub(super) struct UiRevisions {
-    pub(super) instance: String,
-    pub(super) config: u64,
-    pub(super) sync: u64,
-    pub(super) index: u64,
 }
 
 /// Live sessions and the config location, keyed by game id.
@@ -166,7 +156,6 @@ pub(super) async fn load_status(socket: &Path) -> Result<DaemonStatus, String> {
         background_sync: serde_json::from_value(value["background_sync"].clone())
             .unwrap_or_default(),
         protocol_revision: value["protocol_revision"].as_u64(),
-        ui_revisions: serde_json::from_value(value["ui_revisions"].clone()).ok(),
         wine_prefix: value
             .get("wine_prefix")
             .map(|prefix| prefix.as_str().map(str::to_string)),

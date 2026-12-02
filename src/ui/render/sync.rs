@@ -31,7 +31,7 @@ pub(super) fn push_sync(ui: &mut Ui) {
         app.background_setting_error.as_deref().unwrap_or_default(),
         |v| f.set_background_setting_error(v),
     );
-    // 每次打开 GUI 只展示第一条非空汇总；详情仍使用最新轮询状态。
+    // 每次打开 GUI 只展示第一条非空汇总。
     if f.get_background_notice().is_empty() {
         let summary = app.background_sync_status.summary();
         if !summary.is_empty() {

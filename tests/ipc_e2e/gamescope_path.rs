@@ -4,6 +4,55 @@ use super::fixture::Fixture;
 use super::helpers::write_script;
 
 #[test]
+fn launch_environment_changes_reach_gamescope_and_direct_wine_without_restarting() {
+    let mut fixture = Fixture::new("launch-environment");
+    let exe = fixture.dir.join("env-probe.exe");
+    std::fs::write(&exe, b"").unwrap();
+    let probe = fixture.dir.join("env-result");
+    fixture.envs.extend([
+        ("TEST_INHERITED".into(), "original".into()),
+        ("TEST_EMPTY".into(), "original".into()),
+        ("TEST_REPORT".into(), probe.display().to_string()),
+    ]);
+    for engine in ["wine", "gamescope"] {
+        write_script(
+            &fixture.dir.join("bin").join(engine),
+            r#"#!/bin/sh
+[ "$1" = --kotori-warmup ] && exit 0
+printf '%s|%s|%s' "${0##*/}" "${TEST_INHERITED-missing}" "${TEST_EMPTY-missing}" > "$TEST_REPORT"
+exit 33
+"#,
+        );
+    }
+    fixture.start();
+    let game = fixture.rpc("game.create", json!({"name":"Env Probe", "exe_path":exe}));
+    let id = game["result"]["id"].as_str().unwrap();
+    for patch in [
+        json!({"name":"TEST_INHERITED", "mode":"unset", "value":""}),
+        json!({"name":"TEST_EMPTY", "mode":"set", "value":""}),
+    ] {
+        assert!(
+            fixture
+                .rpc("launch.graphics_set", patch)
+                .get("error")
+                .is_none()
+        );
+    }
+    fixture.rpc("game.launch", json!({"id":id}));
+    assert_eq!(
+        std::fs::read_to_string(&probe).unwrap(),
+        "gamescope|missing|"
+    );
+    fixture.rpc("game.update", json!({"id":id, "direct_launch":true}));
+    fixture.rpc(
+        "launch.graphics_set",
+        json!({"name":"TEST_INHERITED", "mode":"inherit", "value":""}),
+    );
+    fixture.rpc("game.launch", json!({"id":id}));
+    assert_eq!(std::fs::read_to_string(&probe).unwrap(), "wine|original|");
+}
+
+#[test]
 fn gamescope_path_updates_the_next_launch_and_environment_check() {
     let mut fixture = Fixture::new("gamescope-path");
     let auto_probe = fixture.enable_fake_display();

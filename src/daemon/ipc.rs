@@ -126,8 +126,19 @@ pub(super) fn claim_socket(lock_path: &Path) -> anyhow::Result<std::fs::File> {
 }
 
 #[cfg(unix)]
-pub(crate) fn try_gui_startup_lock(socket: &Path) -> std::io::Result<Option<std::fs::File>> {
-    try_claim_lock(&lock_path(socket).with_extension("gui-startup.lock"))
+pub(crate) struct GuiStartupLock(std::fs::File);
+
+#[cfg(unix)]
+impl Drop for GuiStartupLock {
+    fn drop(&mut self) {
+        // 并发 fork 的子进程可能还没 exec；只关父进程的 fd 会延长 flock 的寿命。
+        let _ = self.0.unlock();
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn try_gui_startup_lock(socket: &Path) -> std::io::Result<Option<GuiStartupLock>> {
+    Ok(try_claim_lock(&lock_path(socket).with_extension("gui-startup.lock"))?.map(GuiStartupLock))
 }
 
 #[cfg(windows)]

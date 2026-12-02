@@ -3,6 +3,7 @@
 mod cli;
 mod engines;
 mod fixture;
+mod graphics;
 mod lifecycle;
 #[path = "../support/native.rs"]
 mod native;

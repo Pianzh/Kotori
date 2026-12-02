@@ -27,20 +27,16 @@ impl App {
         requested_at: Option<std::time::Instant>,
         enabled: Option<bool>,
         status: BackgroundSyncStatus,
-    ) -> bool {
-        // 保存或后发的轮询已确认新状态；丢掉仍在途的旧回复。
+    ) {
+        // 保存或后发的状态查询已确认新状态；丢掉仍在途的旧回复。
         if requested_at <= self.background_setting_observed_at {
-            return false;
+            return;
         }
         self.background_setting_observed_at = requested_at;
         if !self.background_setting_pending {
             self.background_auto_sync = enabled;
         }
-        let finished = !status.running
-            && (self.background_sync_status.running
-                || self.background_sync_status.revision != status.revision);
         self.background_sync_status = status;
-        finished
     }
 
     pub(super) fn start_background_sync_once(&mut self) -> Task<Message> {

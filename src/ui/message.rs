@@ -70,11 +70,8 @@ pub enum PathTarget {
 #[derive(Debug, Clone)]
 pub enum Message {
     TabChanged(Tab),
-    Refresh,
-    RefreshStatusLoaded(Result<DaemonStatus, String>),
     LibraryRead(u64, Result<Vec<UiGame>, String>),
-    VisibleRead(Box<super::update::refresh::VisibleRead>),
-    DaemonReconnect,
+    DaemonStartupRequested,
     DaemonStartupFinished(Result<daemon_startup::StartupOutcome, String>),
     GamesLoaded(Result<Vec<UiGame>, String>),
     /// 那一颗「启动 / 停止」按钮(同一颗按钮两种时候):该启动还是该停,由 Rust 看
@@ -174,8 +171,7 @@ pub enum Message {
     ActivityFinished(u64, String, Box<Message>),
     /// 一个后台任务 panic 了（见 `driver::spawn`）。
     ///
-    /// 进程不会退出，但两条"只能由自身续期"的链会断：会话轮询那一拍，以及自动保存的
-    /// "在途"标记。收到它就得把界面状态复位、把轮询接回去。
+    /// 回包丢失，复位等待它的界面状态。
     EffectPanicked,
     /// 「重置」:回到已保存的设置(没有保存按钮之后,这是填错值的唯一退路)。
     ResetProfile,
@@ -246,8 +242,12 @@ pub enum Message {
     /// 设置页「环境检查」的结果(`env.report`),以及用户按下的「重新检查」。
     EnvironmentLoaded(u64, Result<Environment, String>),
     EnvironmentReload,
+    GraphicsReload,
+    GraphicsGpu(String),
+    GraphicsVariable(String, String, String),
+    GraphicsReveal(String),
+    GraphicsLoaded(u64, Option<String>, Result<Box<GraphicsSnapshot>, String>),
     StopDone(Result<(), String>),
-    Tick,
 
     // --- cloud sync (settings tab) ---
     /// Box 起来的：`SyncStatus` 是这里最大的一份状态（三个引擎相关的字符串加上
@@ -284,6 +284,11 @@ pub enum Message {
     /// 「云端存档」页：读**索引**列云端有哪些游戏（用户按刷新才走，一次读）。
     CloudRefresh,
     CloudLoaded(Result<CloudListReply, String>),
+    /// 切到「云端存档」页时读**本机缓存**（`sync.cloud_cache`）的回包。
+    ///
+    /// `u64` 是发起这一读时的 `cache_generation`：切页 / 重复进入 / 之后又按了刷新、删除
+    /// 或深扫，更早那一趟的回包就不能再盖掉更新近的结果。
+    CloudCacheLoaded(u64, Result<CloudListReply, String>),
     /// 深度扫描：读**所有身份卡**、重建索引、顺手把能自动绑的绑上（慢，用户主动按）。
     CloudScan,
     CloudScanned(Result<CloudListReply, String>),

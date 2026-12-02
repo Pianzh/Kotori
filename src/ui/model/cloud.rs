@@ -182,8 +182,11 @@ pub struct CloudState {
     pub rows: Vec<CloudGameRow>,
     /// 桶里**建过索引**没有。`false` = 还没建过（要提示去深扫一次），与"云端没有游戏"分得开。
     pub indexed: bool,
-    /// 这一次运行里**读过一次**了吗（进页面自动读一次，之后要用户自己按刷新）。
-    pub loaded_once: bool,
+    /// 切页时那次**本机缓存**读取的代号：每进一次页面换一个，旧回包据此作废。
+    pub cache_generation: u64,
+    /// 正在读本机缓存（切页自动发起，不联网）。
+    pub cache_loading: bool,
+    /// 正在主动刷新云端索引（会联网；与上面的缓存读取分开）。
     pub loading: bool,
     /// 正在深度扫描（读所有身份卡，慢）。
     pub scanning: bool,
@@ -210,7 +213,8 @@ impl Default for CloudState {
         Self {
             rows: Vec::new(),
             indexed: false,
-            loaded_once: false,
+            cache_generation: 0,
+            cache_loading: false,
             loading: false,
             scanning: false,
             msg: None,
@@ -397,7 +401,6 @@ impl CloudState {
     pub(in crate::ui) fn loaded(&mut self, reply: CloudListReply) {
         self.rows = reply.rows;
         self.indexed = reply.indexed;
-        self.loaded_once = true;
         self.loading = false;
         self.open = None;
         self.versions.clear();

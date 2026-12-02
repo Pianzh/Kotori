@@ -24,29 +24,34 @@ impl App {
         self.cloud.ok = true;
         self.cloud.indexed = reply.indexed;
         self.cloud.rows = reply.rows;
-        self.cloud.loaded_once |= !reply.cached_at.is_empty();
         if self.cloud.open.is_some() && self.cloud.opened().is_none() {
             self.cloud.back();
             self.cloud_version.closed();
         }
     }
 
-    /// 切到「云端存档」时该做什么：**第一次进来**读一次索引（一次读，便宜）。
+    /// 切到「云端存档」时该做什么：每一趟都问一次 daemon 的**本机缓存**。
     ///
-    /// 只读一次：之后的刷新由用户自己按 —— 读云端这件事不该跟着切页面反复发生。
-    /// 读的是**本机缓存**（`refresh = false`）：平时这一步根本不碰网络，只有缓存过了一小时
-    /// 或者本地还没有缓存时才会真的去云端（daemon 那边判，见 `cloud_index_view`）。
+    /// 走 `sync.cloud_cache` 而不是 `sync.cloud_list(refresh = false)`：后者在缓存缺失或
+    /// 过期时会顺手联网刷新（可能拉起 rclone），而「进页面」不该是这个动作。过期也照读缓存，
+    /// 要新内容由用户按「刷新」或「深度扫描云端」。
+    ///
+    /// `cache_generation` 是这一趟的标记：切页、重复进入、之后的刷新/删除/深扫都会让更早
+    /// 发出的缓存回包作废，不能盖掉更新近的结果。
     pub(super) fn cloud_entered(&mut self) -> Task<Message> {
-        if self.cloud.loaded_once {
-            return Task::none();
-        }
-        self.cloud.loading = true;
+        self.cloud.cache_generation = self.cloud.cache_generation.wrapping_add(1);
+        let generation = self.cloud.cache_generation;
+        self.cloud.cache_loading = true;
         self.cloud.msg = Some("正在读本机那份云端清单…".to_string());
         let socket = self.daemon_socket.clone();
         self.activity(
             "拉取云端清单",
-            async move { cloud_list(&socket, false).await },
-            Message::CloudLoaded,
+            async move {
+                crate::rpc::call(&socket, "sync.cloud_cache", None)
+                    .await
+                    .and_then(|value| parse_cloud_list(&value))
+            },
+            move |result| Message::CloudCacheLoaded(generation, result),
         )
     }
 
@@ -67,6 +72,9 @@ impl App {
                 )
             }
             Message::CloudLoaded(result) => {
+                // 刷新已经给出结果：在它之前发出去的缓存读取都不该再回来盖它。
+                self.cloud.cache_generation = self.cloud.cache_generation.wrapping_add(1);
+                self.cloud.cache_loading = false;
                 self.cloud.loading = false;
                 self.cloud.scanning = false;
                 match result {
@@ -84,6 +92,33 @@ impl App {
                 }
                 Task::none()
             }
+            Message::CloudCacheLoaded(generation, result) => {
+                // 这一趟已经过期（切页、重复进入、之后的刷新/删除/深扫）：不要拿旧缓存盖新结果。
+                if generation != self.cloud.cache_generation {
+                    return Task::none();
+                }
+                self.cloud.cache_loading = false;
+                // 缓存只负责「回到这一页时显示上次看到的清单」；不在这一页就不铺。
+                if self.tab != Tab::Cloud {
+                    return Task::none();
+                }
+                // 主动刷新 / 深扫 / 删除在途时，让它们的结果优先，这一趟缓存先不应用。
+                if self.cloud.loading
+                    || self.cloud.scanning
+                    || self.cloud.busy
+                    || self.cloud_version.busy
+                {
+                    return Task::none();
+                }
+                match result {
+                    Ok(reply) => self.apply_cached_cloud(reply),
+                    Err(e) => {
+                        self.cloud.ok = false;
+                        self.cloud.msg = Some(format!("读本机云端清单失败: {e}"));
+                    }
+                }
+                Task::none()
+            }
             Message::CloudScan => {
                 self.cloud.scanning = true;
                 self.cloud.msg =
@@ -97,6 +132,9 @@ impl App {
                 )
             }
             Message::CloudScanned(result) => {
+                // 深扫的清单比任何更早发出的缓存读取都新。
+                self.cloud.cache_generation = self.cloud.cache_generation.wrapping_add(1);
+                self.cloud.cache_loading = false;
                 self.cloud.scanning = false;
                 match result {
                     Ok(reply) => {
@@ -201,6 +239,9 @@ impl App {
             }
             Message::CloudDeleted(result) => {
                 self.cloud.deleted(result);
+                // 删除结果比更早发出的缓存读取新：作废那些回包。
+                self.cloud.cache_generation = self.cloud.cache_generation.wrapping_add(1);
+                self.cloud.cache_loading = false;
                 Task::none()
             }
             // ── 再下一层：一个存档的管理页（现在只有删除） ──
@@ -252,6 +293,9 @@ impl App {
                 if let Some((version, summary)) = self.cloud_version.deleted(result) {
                     self.cloud.forget_version(&version, summary);
                 }
+                // 删除结果比更早发出的缓存读取新：作废那些回包。
+                self.cloud.cache_generation = self.cloud.cache_generation.wrapping_add(1);
+                self.cloud.cache_loading = false;
                 Task::none()
             }
             // 委派是按变体名精确列的：漏一个就会走到这里，测试会立刻炸。
@@ -279,4 +323,117 @@ fn cloud_summary(reply: &CloudListReply) -> String {
         message.push_str(&format!("\n{trouble}"));
     }
     message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(name: &str, from_cache: bool) -> CloudListReply {
+        CloudListReply {
+            indexed: true,
+            from_cache,
+            cached_at: "2026-09-23T10:15:00Z".into(),
+            rows: vec![CloudGameRow {
+                cloud_key: format!("key-{name}"),
+                name: name.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn entering_cloud_asks_for_the_daemon_cache_every_time() {
+        let (mut app, _) = App::new();
+
+        let before = app.cloud.cache_generation;
+        assert_eq!(app.cloud_entered().into_effects().len(), 1);
+        assert_eq!(app.cloud.cache_generation, before + 1);
+        assert!(app.cloud.cache_loading);
+
+        let entered = app.cloud.cache_generation;
+        assert_eq!(app.cloud_entered().into_effects().len(), 1);
+        assert_eq!(app.cloud.cache_generation, entered + 1);
+    }
+
+    #[test]
+    fn a_cache_reply_only_applies_on_the_cloud_page() {
+        let (mut app, _) = App::new();
+        let generation = app.cloud.cache_generation;
+        app.cloud.cache_loading = true;
+
+        app.tab = Tab::Games;
+        let _ = app.update(Message::CloudCacheLoaded(
+            generation,
+            Ok(reply("cached", true)),
+        ));
+        assert!(app.cloud.rows.is_empty());
+        assert!(!app.cloud.cache_loading);
+
+        app.tab = Tab::Cloud;
+        app.cloud.cache_loading = true;
+        let _ = app.update(Message::CloudCacheLoaded(
+            generation,
+            Ok(reply("cached", true)),
+        ));
+        assert_eq!(app.cloud.rows[0].name, "cached");
+    }
+
+    #[test]
+    fn a_cache_reply_cannot_override_a_refresh_scan_or_delete_in_flight() {
+        let (mut app, _) = App::new();
+        app.tab = Tab::Cloud;
+
+        let generation = app.cloud.cache_generation;
+        let _ = app.update(Message::CloudRefresh);
+        app.cloud.cache_loading = true;
+        let _ = app.update(Message::CloudCacheLoaded(
+            generation,
+            Ok(reply("stale", true)),
+        ));
+        assert!(app.cloud.rows.is_empty(), "刷新在途时缓存回包不应用");
+        assert!(app.cloud.loading, "缓存回包不能复位刷新的 loading");
+        assert!(!app.cloud.cache_loading, "缓存自己的 loading 要收掉");
+
+        let _ = app.update(Message::CloudLoaded(Ok(reply("fresh", false))));
+        assert_eq!(app.cloud.rows[0].name, "fresh");
+        let _ = app.update(Message::CloudCacheLoaded(
+            generation,
+            Ok(reply("stale", true)),
+        ));
+        assert_eq!(app.cloud.rows[0].name, "fresh", "刷新完成后旧缓存回包作废");
+
+        let generation = app.cloud.cache_generation;
+        let _ = app.update(Message::CloudScan);
+        app.cloud.cache_loading = true;
+        let _ = app.update(Message::CloudCacheLoaded(
+            generation,
+            Ok(reply("stale", true)),
+        ));
+        assert_eq!(app.cloud.rows[0].name, "fresh", "深扫在途时缓存回包不应用");
+        assert!(app.cloud.scanning, "缓存回包不能复位深扫的 scanning");
+
+        let _ = app.update(Message::CloudScanned(Ok(reply("scanned", false))));
+        assert_eq!(app.cloud.rows[0].name, "scanned");
+        let _ = app.update(Message::CloudCacheLoaded(
+            generation,
+            Ok(reply("stale", true)),
+        ));
+        assert_eq!(
+            app.cloud.rows[0].name, "scanned",
+            "深扫完成后旧缓存回包作废"
+        );
+
+        let generation = app.cloud.cache_generation;
+        app.cloud.busy = true;
+        app.cloud.cache_loading = true;
+        let _ = app.update(Message::CloudCacheLoaded(
+            generation,
+            Ok(reply("stale", true)),
+        ));
+        assert!(app.cloud.busy, "缓存回包不能复位删除的 busy");
+        assert!(!app.cloud.cache_loading);
+        assert_eq!(app.cloud.rows[0].name, "scanned");
+    }
 }

@@ -64,6 +64,54 @@ fn old_status() -> Value {
 }
 
 #[tokio::test]
+async fn switching_tabs_reads_the_daemon_cache_without_scheduling_another_read() {
+    let (dir, socket) = fixture();
+    let mut methods = Vec::new();
+    let server = mock(&socket, move |request| {
+        let method = request["method"].as_str().unwrap();
+        methods.push(method.to_owned());
+        let body = match method {
+            "daemon.status" => json!({"running": true, "protocol_revision": PROTOCOL_REVISION}),
+            "game.list" => json!({"games": []}),
+            "sync.cloud_cache" => json!({"indexed": false, "games": [], "from_cache": true}),
+            other => panic!("切页不应调用 {other}"),
+        };
+        let done = methods.len() == 4;
+        if done {
+            assert_eq!(
+                methods,
+                [
+                    "daemon.status",
+                    "sync.cloud_cache",
+                    "daemon.status",
+                    "game.list"
+                ]
+            );
+        }
+        (json!({"result": body}), done)
+    });
+    let (mut app, _) = App::new();
+    app.daemon_socket = socket;
+    app.daemon_startup = StartupState::Ready;
+    app.background_start_sent = true;
+    for tab in [Tab::Cloud, Tab::Games] {
+        let reads = app.update(Message::TabChanged(tab)).into_effects();
+        assert_eq!(reads.len(), 2);
+        for read in reads {
+            assert!(
+                app.update(read.await).into_effects().is_empty(),
+                "切页读取不应续期"
+            );
+        }
+        if tab == Tab::Cloud {
+            assert!(app.cloud.ok, "{:?}", app.cloud.msg);
+        }
+    }
+    server.await.unwrap();
+    drop(dir);
+}
+
+#[tokio::test]
 async fn absent_daemon_is_started_and_must_pass_the_handshake() {
     let (dir, socket) = fixture();
     let paused = AtomicBool::new(false);
@@ -121,6 +169,7 @@ async fn idle_legacy_is_replaced_once_and_the_same_or_newer_protocol_is_kept() {
 async fn busy_sync_sessions_and_a_second_gui_do_not_trigger_shutdown() {
     for info in [
         json!({"running": true, "sessions": [{"session_id": "watching"}]}),
+        json!({"running": true, "protocol_revision": 2, "sessions": [{"session_id": "playing"}]}),
         json!({"running": true, "sessions": [], "background_sync": {"running": true}}),
         old_status(),
     ] {
@@ -147,9 +196,6 @@ async fn busy_sync_sessions_and_a_second_gui_do_not_trigger_shutdown() {
         assert!(
             matches!(outcome, StartupOutcome::Deferred(reason) if reason.contains("另一个界面"))
         );
-        // 并行测试可能正在 fork，单独 drop 后，子进程可在 exec 前短暂持有同一把 flock。
-        // 显式释放模拟 GUI 的锁，让下面只验证服务是否忙碌。
-        lock.unlock().unwrap();
         drop(lock);
         let outcome = connect_with(&socket, dir.path(), &paused, || async {
             panic!("忙时不能重启")
@@ -164,7 +210,7 @@ async fn busy_sync_sessions_and_a_second_gui_do_not_trigger_shutdown() {
 }
 
 #[tokio::test]
-async fn a_failed_replacement_is_not_restarted_again_by_the_poll() {
+async fn a_failed_replacement_is_not_restarted_again_by_navigation() {
     let (dir, socket) = fixture();
     let old = mock(&socket, |request| match request["method"].as_str() {
         Some("daemon.status") => result(old_status()),
@@ -183,11 +229,13 @@ async fn a_failed_replacement_is_not_restarted_again_by_the_poll() {
     assert_eq!(app.service_msg.as_deref(), Some("模拟启动失败"));
     assert!(!app.background_start_sent);
     assert!(
-        app.update(Message::DaemonReconnect)
+        app.update(Message::DaemonStartupRequested)
             .into_effects()
             .is_empty()
     );
-    let mut effects = app.update(Message::Tick).into_effects();
+    let mut effects = app
+        .update(Message::TabChanged(Tab::Settings))
+        .into_effects();
     assert!(matches!(
         effects.remove(0).await,
         Message::StatusLoaded(Err(_))

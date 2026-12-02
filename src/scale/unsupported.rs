@@ -172,6 +172,7 @@ mod tests {
             args: &args,
             game_dir: &dir,
             wine_prefix: None,
+            environment: None,
             profile: &profile,
             process_name: None,
             watch_only: false,

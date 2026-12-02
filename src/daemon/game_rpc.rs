@@ -121,24 +121,34 @@ impl Daemon {
     }
 
     pub(super) async fn rpc_game_launch(&self, id: &str, selfcheck: bool) -> Result<Value, String> {
-        let (game, wine_prefix, prefix_source) = {
+        let (game, wine_prefix, prefix_source, launch) = {
             let config = self.config.read().await;
             let Some(game) = config.games.get(id).cloned() else {
                 return Err(format!("配置中找不到游戏: {id}"));
             };
             let (prefix, source) = crate::wine::resolve_prefix(&game, &config);
-            (game, prefix, source)
+            (game, prefix, source, config.launch.clone())
         };
 
         let mounts = crate::mount::MountTable::read();
-        let paths = game.resolved_game_dir_with(&mounts).and_then(|game_dir| {
+        let prepared: Result<_, String> = async {
+            let game_dir = game.resolved_game_dir_with(&mounts)?;
             let exe = game.resolved_exe_with(&mounts)?;
             if !game_dir.is_dir() || !exe.is_file() {
                 return Err("游戏目录或可执行文件不存在，请检查磁盘和游戏位置".into());
             }
-            Ok((game_dir, exe))
-        });
-        let (game_dir, exe_path) = match paths {
+            let devices = if launch.gpu.is_some() {
+                crate::graphics::discover_devices(&launch).await
+            } else {
+                Vec::new()
+            };
+            let environment =
+                crate::graphics::LaunchEnvironment::prepare(&launch, game.direct_launch, &devices)
+                    .map_err(|error| format!("启动设置无效：{error}"))?;
+            Ok((game_dir, exe, environment))
+        }
+        .await;
+        let (game_dir, exe_path, environment) = match prepared {
             Ok(paths) => paths,
             Err(error) => {
                 #[cfg(unix)]
@@ -236,8 +246,6 @@ impl Daemon {
             id,
             game.direct_launch,
         );
-        #[cfg(unix)]
-        let gamescope_path = self.config.read().await.launch.gamescope_path.clone();
         let spec = LaunchSpec {
             game_id: id,
             #[cfg(unix)]
@@ -247,7 +255,8 @@ impl Daemon {
             game_dir: &game_dir,
             wine_prefix: Some(&wine_prefix),
             #[cfg(unix)]
-            gamescope_path: gamescope_path.as_deref(),
+            gamescope_path: launch.gamescope_path.as_deref(),
+            environment: Some(&environment),
             profile: &game.scale_profile,
             process_name: game.process_name.as_deref(),
             watch_only: false,

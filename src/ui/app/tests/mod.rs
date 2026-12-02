@@ -148,7 +148,7 @@ fn stopping_the_service_by_hand_is_not_undone_by_the_ui() {
     );
 
     // 刷新与失败重试都不许把它拉回来。
-    let _ = app.update(Message::Refresh);
+    let _ = app.update(Message::TabChanged(Tab::Settings));
     let _ = app.update(Message::GamesLoaded(Err("无法连接守护进程".into())));
     assert!(app.daemon_paused);
     assert_eq!(app.retry_attempts, 0, "停掉的服务不该进退避重试循环");
@@ -165,8 +165,7 @@ fn stopping_the_service_by_hand_is_not_undone_by_the_ui() {
     assert_eq!(app.retry_attempts, 0);
 }
 
-/// 后台任务 panic 之后必须能复位:轮询那一拍是"只能由自身续期"的,自动保存的"在途"
-/// 标记也只在成功回包里清 —— 不接上,界面会活着但永远不再刷新状态、也永远不再保存。
+/// 后台任务失败后释放在途标记，等下一个用户操作。
 #[test]
 fn a_panicked_background_task_gets_the_ui_back_on_its_feet() {
     let (mut app, _task) = App::new();
@@ -180,11 +179,7 @@ fn a_panicked_background_task_gets_the_ui_back_on_its_feet() {
     assert!(app.save_in_flight.is_none());
     assert!(!app.service_busy);
     assert!(!app.sync_form.busy);
-    assert_eq!(
-        task.into_effects().len(),
-        2,
-        "复位之后必须把轮询那一拍接回去(一次状态查询 + 下一拍的定时器)"
-    );
+    assert!(task.into_effects().is_empty(), "复位不应启动常驻轮询");
 }
 
 /// 没停成 / 别处又起了一个:界面必须说实话,不能一边"已连接"一边"已停止"。

@@ -11,6 +11,7 @@ mod add;
 mod background_sync;
 mod banner;
 mod cloud;
+mod graphics;
 mod picker;
 mod profile;
 pub(super) mod refresh;
@@ -39,7 +40,20 @@ impl App {
 
         match message {
             Message::TabChanged(tab) => {
+                if self.tab == tab && self.selected.is_none() {
+                    return Task::none();
+                }
+                let flush = if self.draft.is_some() {
+                    let task = self.begin_auto_save();
+                    self.cancel_auto_save();
+                    task
+                } else {
+                    Task::none()
+                };
                 self.refresh.leave_detail();
+                if self.tab == Tab::Settings {
+                    self.leave_graphics();
+                }
                 self.tab = tab;
                 self.selected = None;
                 self.draft = None;
@@ -51,7 +65,7 @@ impl App {
                 // 「云端存档」那两层覆盖同理（切页之后再切回来是另一份清单）。
                 self.cloud_version.closed();
                 self.error = None;
-                self.load_tab_data()
+                Task::batch([flush, self.read_status(), self.load_tab_data()])
             }
             // 「从正在运行的进程里挑」那一族消息在 `update/picker.rs`。
             m @ (Message::ProcessPickerOpen
@@ -59,10 +73,12 @@ impl App {
             | Message::ProcessQueryChanged(..)
             | Message::ProcessPicked(..)
             | Message::ProcessPickerClose) => self.update_picker(m),
-            Message::Refresh => self.refresh_clicked(),
-            Message::RefreshStatusLoaded(result) => self.manual_status_loaded(result),
             Message::LibraryRead(generation, result) => self.library_read(generation, result),
-            Message::VisibleRead(read) => self.visible_read(*read),
+            m @ (Message::GraphicsReload
+            | Message::GraphicsGpu(_)
+            | Message::GraphicsVariable(..)
+            | Message::GraphicsReveal(_)
+            | Message::GraphicsLoaded(..)) => self.update_graphics(m),
             Message::DaemonStartupFinished(result) => self.daemon_startup_finished(result),
             Message::GamesLoaded(Ok(games)) => {
                 let first_connection = self.daemon_startup == daemon_startup::StartupState::Ready
@@ -83,14 +99,7 @@ impl App {
                     return start;
                 }
                 // 首屏只问会话和后台同步状态；完整的 `sync.status` 留给云同步页和显式操作。
-                let socket = self.daemon_socket.clone();
-                Task::batch([
-                    start,
-                    Task::perform(
-                        async move { load_status(&socket).await },
-                        Message::StatusLoaded,
-                    ),
-                ])
+                Task::batch([start, self.read_status()])
             }
             Message::GamesLoaded(Err(e)) => {
                 self.loading = false;
@@ -105,26 +114,14 @@ impl App {
                     self.daemon_startup = daemon_startup::StartupState::Pending;
                     self.background_start_sent = false;
                 }
-                // Self-heal: keep retrying with backoff, so the UI recovers on
-                // its own once the daemon is back.
-                self.retry_attempts = self.retry_attempts.saturating_add(1);
-                if self.retry_attempts <= MAX_AUTO_RETRIES {
-                    let delay = retry_delay(self.retry_attempts);
-                    return Task::batch([
-                        error_task,
-                        Task::perform(async move { tokio::time::sleep(delay).await }, |_| {
-                            Message::DaemonReconnect
-                        }),
-                    ]);
+                Task::batch([error_task, self.retry_daemon_startup()])
+            }
+            Message::DaemonStartupRequested => match self.daemon_startup {
+                daemon_startup::StartupState::Pending | daemon_startup::StartupState::Deferred => {
+                    self.begin_daemon_startup()
                 }
-                error_task
-            }
-            Message::DaemonReconnect
-                if self.daemon_startup == daemon_startup::StartupState::Pending =>
-            {
-                self.begin_daemon_startup()
-            }
-            Message::DaemonReconnect => Task::none(),
+                _ => Task::none(),
+            },
             // 一颗按钮两种时候:该启动还是该停由 `run_action` 说了算(文案也从同一
             // 份会话表来,所以两者不可能再说两套话)。
             Message::ToggleRun(game_id) => self.toggle_run(game_id),
@@ -171,11 +168,7 @@ impl App {
                             .unwrap_or("?");
                         tracing::info!("game session started: {sid}");
                         self.error = None;
-                        let socket = self.daemon_socket.clone();
-                        Task::perform(
-                            async move { load_status(&socket).await },
-                            Message::StatusLoaded,
-                        )
+                        self.read_status()
                     }
                     Err(e) => self.set_error(e),
                 }
@@ -235,7 +228,7 @@ impl App {
                 self.confirm_delete = false;
                 self.confirm_stop = false;
                 self.versions.closed();
-                flush
+                Task::batch([flush, self.read_status(), self.load_tab_data()])
             }
             Message::SearchChanged(query) => {
                 self.search = query;
@@ -375,6 +368,7 @@ impl App {
             // 它只读云端、一个字都不改本机配置，所以与上面那一族分开列。
             m @ (Message::CloudRefresh
             | Message::CloudLoaded(..)
+            | Message::CloudCacheLoaded(..)
             | Message::CloudScan
             | Message::CloudScanned(..)
             | Message::CloudSearch(..)
@@ -416,14 +410,7 @@ impl App {
                     Err(e) => self.set_error(e),
                     Ok(()) => Task::none(),
                 };
-                let socket = self.daemon_socket.clone();
-                Task::batch([
-                    error_task,
-                    Task::perform(
-                        async move { load_status(&socket).await },
-                        Message::StatusLoaded,
-                    ),
-                ])
+                Task::batch([error_task, self.read_status()])
             }
             Message::SyncAskAnswered(choice) => self.sync_ask_answered(choice),
             // 「改配对…」：收起这一问、打开云端清单（挑完接着启动，见 `update/run.rs`）。
@@ -449,15 +436,15 @@ impl App {
                 }
                 Task::none()
             }
-            // 后台任务 panic 之后的复位:见 `driver::spawn` 的注释 —— 不把这两条链接上,
-            // 界面会"活着但什么都不做"(状态不再刷新,设置改了也永远不会保存)。
+            // 后台任务 panic 后清掉等不到回包的在途状态。
             Message::EffectPanicked => {
-                tracing::error!("一个后台任务 panic 了，正在复位界面状态并接回轮询");
+                tracing::error!("一个后台任务 panic 了，正在复位界面状态");
                 self.save_in_flight = None;
                 self.pending_save = None;
                 self.saving = false;
                 self.service_busy = false;
                 self.gamescope.busy = false;
+                self.graphics.clear();
                 self.sync_form.busy = false;
                 self.sync_form.finish_settings_save(false);
                 self.background_setting_pending = false;
@@ -471,7 +458,7 @@ impl App {
                 self.launching = None;
                 self.creating = false;
                 self.picking = false;
-                self.poll_status()
+                Task::none()
             }
             // 一件耗时的事跑完了：摘掉底部那行"正在…"，把它记成"刚做完什么、花了多久"，
             // 然后照常处理它自己的回包（`App::activity` 是唯一挂它的地方）。

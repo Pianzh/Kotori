@@ -135,6 +135,8 @@ impl Daemon {
             "process.list" => respond(id, self.rpc_process_list().await),
             "wine.status" => respond(id, self.rpc_wine_status().await),
             "env.report" => respond(id, self.rpc_env_report().await),
+            "launch.graphics" => self.handle_graphics_read(id, req.params).await,
+            "launch.graphics_set" => self.handle_graphics_set(id, req.params).await,
             #[cfg(unix)]
             "gamescope.status" => respond(id, self.rpc_gamescope_status().await),
             #[cfg(unix)]

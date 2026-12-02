@@ -34,6 +34,7 @@ mod cloud_version;
 mod confirm;
 mod detail;
 mod games;
+mod graphics;
 mod settings;
 mod sync;
 mod versions;
@@ -59,6 +60,7 @@ pub(super) fn render(ui: &mut Ui) {
     push_sync_banner(ui);
     push_versions(ui);
     push_settings(ui);
+    graphics::push(ui);
 
     // 调试面板（设置页那一块「调试」，见 `ui::debug`）：**两半都要有**。
     // feature 开着时把按钮清单与 `debug-visible = true` 推下去；关着时每帧推一次
@@ -98,17 +100,11 @@ fn push_shell(ui: &mut Ui) {
     push_int(w.get_connection_state(), state, |v| {
         w.set_connection_state(v)
     });
-    push_bool(
-        w.get_can_reconnect(),
-        app.daemon_connected == Some(false),
-        |v| w.set_can_reconnect(v),
-    );
     push_str(
         w.get_error(),
         app.error.as_deref().unwrap_or_default(),
         |v| w.set_error(v),
     );
-    push_bool(w.get_loading(), app.loading, |v| w.set_loading(v));
     push_bool(w.get_saving(), app.saving, |v| w.set_saving(v));
     // 底部状态栏：**现在在干什么** + 刚干完什么、花了多久（用户 2026-09-28 要的
     // "kotori 当前状态"，理由与"为什么不报百分比"写在 `model::activity` 顶上）。
@@ -122,7 +118,8 @@ fn push_shell(ui: &mut Ui) {
 ///
 /// Returns the text and the colour code the window wants: 0 检测中, 1 已连接,
 /// 2 未连接. "Still retrying" is a different thing to tell a user than "gave
-/// up" — with the retry counter spent, a "重连" button is the only way back.
+/// up" — the sidebar only reports it; recovering a stopped service is the
+/// settings page's job.
 fn connection_label(app: &App) -> (String, i32) {
     if !app.daemon_paused && app.daemon_startup == daemon_startup::StartupState::Deferred {
         return ("等待后台服务升级…".to_string(), 0);
@@ -154,8 +151,7 @@ fn push_process_picker(ui: &mut Ui) {
     push_bool(w.get_loading(), picker.loading(), |v| w.set_loading(v));
     push_str(w.get_query(), picker.query(), |v| w.set_query(v));
 
-    // 整表只在内容变了时重建(规矩 2):3 秒一次的状态轮询也会走到这里,而重建
-    // 会让用户正在滚的那一屏跳回顶部。
+    // 只在内容变了时重建，以保留滚动位置。
     let rows: Vec<ProcessPickRow> = picker
         .rows()
         .iter()

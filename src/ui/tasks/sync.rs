@@ -30,9 +30,8 @@ pub(in crate::ui) async fn allow_upload(socket: &Path, game_id: &str) -> Result<
 
 /// Read the cloud-sync status. Secrets are never returned by the daemon, so
 /// this can be held in the UI without any caution.
-pub(in crate::ui) async fn load_sync_status() -> Result<SyncStatus, String> {
-    let socket = crate::config::socket_path();
-    let value = crate::rpc::call(&socket, "sync.status", None).await?;
+pub(in crate::ui) async fn load_sync_status(socket: &Path) -> Result<SyncStatus, String> {
+    let value = crate::rpc::call(socket, "sync.status", None).await?;
     parse_sync_status(&value)
 }
 

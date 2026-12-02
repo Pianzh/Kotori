@@ -24,6 +24,7 @@ mod environment;
 // `pub(crate)`（同上面的 `MatchReply`）。
 mod form_msg;
 mod game;
+mod graphics;
 mod picker;
 mod session;
 mod sync;
@@ -31,6 +32,8 @@ mod versions;
 
 pub use environment::{ConfigSource, WineStatus};
 pub use game::{SavePathDraft, UiGame};
+pub(in crate::ui) use graphics::GraphicsSettings;
+pub(crate) use graphics::GraphicsSnapshot;
 pub use picker::ProcessRow;
 pub use session::SessionInfo;
 pub(super) use sync::BackgroundSyncStatus;
@@ -63,7 +66,7 @@ pub(super) use game::{AUTOSAVE_DEBOUNCE, Draft, MountRef, SAVE_PATH_KINDS, SaveA
 // 放宽到 `pub(crate)`，否则 clippy 报"类型比用到它的那个字段更私有"。
 pub(crate) use game::SaveScope;
 pub(super) use picker::ProcessPicker;
-pub(super) use session::{MAX_AUTO_RETRIES, STATUS_POLL};
+pub(super) use session::MAX_AUTO_RETRIES;
 pub(super) use sync::{
     CredentialStore, SyncAskCloud, SyncForm, background_auto_sync_patch, engine_switched_note,
 };

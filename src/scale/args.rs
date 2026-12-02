@@ -52,15 +52,34 @@ pub fn build_gamescope_args(
     screen: (u32, u32),
     game_cmd: &[String],
 ) -> Vec<String> {
+    let mut args = scale_options(profile, screen);
+    args.push("--".into());
+    args.extend_from_slice(game_cmd);
+    args
+}
+
+pub(super) fn build_gamescope_launch_args(
+    profile: &ScaleProfile,
+    screen: (u32, u32),
+    game_cmd: &[String],
+    preference: Option<&str>,
+) -> Vec<String> {
+    let mut args = super::build_gamescope_args(profile, screen, game_cmd);
+    // 显式设备独立于缩放档案，紧挨分隔符使它优先于自由参数中较早的同名项。
+    if let Some(preference) = preference {
+        let separator = args.len() - game_cmd.len() - 1;
+        args.insert(separator, format!("--prefer-vk-device={preference}"));
+    }
+    args
+}
+
+fn scale_options(profile: &ScaleProfile, screen: (u32, u32)) -> Vec<String> {
     // Everything kotori would have worked out is dropped, not merged: the user's
     // line is the whole command line. `--` is still ours to add (and `validate`
     // rejects a user-written one — two of them would turn the second into the
     // command gamescope tries to run).
     if profile.free_form() {
-        let mut args = profile.gamescope_args.clone();
-        args.push("--".into());
-        args.extend(game_cmd.iter().cloned());
-        return args;
+        return profile.gamescope_args.clone();
     }
 
     let mut args: Vec<String> = Vec::new();
@@ -123,12 +142,6 @@ pub fn build_gamescope_args(
         args.push("-f".into());
     }
 
-    // Separator
-    args.push("--".into());
-
-    // Game command
-    args.extend(game_cmd.iter().cloned());
-
     args
 }
 
@@ -152,6 +165,34 @@ mod tests {
 
     fn game_cmd() -> Vec<String> {
         vec!["/usr/bin/wine".into(), "/games/x/game.exe".into()]
+    }
+
+    #[test]
+    fn gpu_preference_preserves_structured_and_free_form_scaling_arguments() {
+        let structured = profile(ScaleAlgorithm::Fsr { sharpness: 2 });
+        let custom = ScaleProfile {
+            gamescope_args: vec![
+                "-F".into(),
+                "nis".into(),
+                "--prefer-vk-device=10de:28e0".into(),
+            ],
+            ..structured.clone()
+        };
+        let game = [
+            "wine".into(),
+            "game.exe".into(),
+            "--prefer-vk-device=game-arg".into(),
+        ];
+        for profile in [structured, custom] {
+            let expected = build_gamescope_args(&profile, SCREEN, &game);
+            let mut selected =
+                build_gamescope_launch_args(&profile, SCREEN, &game, Some("8086:46a6"));
+            assert_eq!(
+                selected.remove(selected.len() - game.len() - 2),
+                "--prefer-vk-device=8086:46a6"
+            );
+            assert_eq!(selected, expected);
+        }
     }
 
     /// Index of a flag, or panic with a readable message.

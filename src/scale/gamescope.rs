@@ -184,18 +184,8 @@ impl ScaleEngine for GamescopeScaleEngine {
             command.env("WINEPREFIX", prefix);
         }
 
-        // gamescope enables its Vulkan "gamescope WSI" layer for the game
-        // (`setenv("ENABLE_GAMESCOPE_WSI", "1", 0)` — the trailing 0 means "only if
-        // not already set"), and that layer's explicit-sync path is what makes
-        // gamescope die on NVIDIA in nested Wayland mode: measured here as
-        // `vkImportSemaphoreFdKHR failed` followed by SIGSEGV about seven seconds
-        // into the game, with `ENABLE_GAMESCOPE_WSI=0` surviving (ValveSoftware/
-        // gamescope#1662). Disabling it costs one copy per frame (DXVK presents
-        // through Xwayland rather than straight into gamescope) — it does *not*
-        // replace DXVK, which is the only D3D path on the ARM target. A user who
-        // wants to try the layer anyway only has to export ENABLE_GAMESCOPE_WSI=1.
-        if std::env::var_os("ENABLE_GAMESCOPE_WSI").is_none() {
-            command.env("ENABLE_GAMESCOPE_WSI", "0");
+        if let Some(environment) = spec.environment {
+            environment.apply(&mut command);
         }
         if let Some(log) = spec.launch_log {
             log.attach(&mut command);

@@ -144,9 +144,7 @@ fn service_hint(paused: bool) -> String {
     let base = "启动服务 = 把守护进程拉起来(界面本身不会替它跑)。停止服务只停守护进程:\
                 正在玩的这一局不受影响,但它退出后不会再自动上传存档;下次打开界面时也会自动把它拉起来。";
     if paused {
-        format!(
-            "{base}\n现在它是停着的状态,所以「刷新 / 重连」都不会把它拉起来 —— 要它回来就点「启动服务」。"
-        )
+        format!("{base}\n服务已停止。要在当前界面恢复使用，请点「启动服务」。")
     } else {
         base.to_string()
     }
@@ -172,8 +170,7 @@ mod tests {
         app.service_busy = true;
         assert_eq!(service_state(&app).1, 0);
 
-        // 停着的时候说明里要写"刷新也拉不起来",否则用户会去点刷新。
-        assert!(service_hint(true).contains("重连"));
-        assert!(!service_hint(false).contains("重连"));
+        assert!(service_hint(true).contains("请点「启动服务」"));
+        assert!(!service_hint(false).contains("服务已停止"));
     }
 }

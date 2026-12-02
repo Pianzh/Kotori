@@ -15,6 +15,7 @@ mod background_sync;
 mod dispatch;
 mod game_rpc;
 mod game_write;
+mod graphics_rpc;
 mod index_download;
 mod index_refresh;
 mod ipc;
@@ -471,6 +472,9 @@ pub(super) fn summarize_request(line: &str) -> String {
         return "<不是合法的 JSON>".to_string();
     };
     let method = value.get("method").and_then(|v| v.as_str()).unwrap_or("?");
+    if matches!(method, "launch.graphics" | "launch.graphics_set") {
+        return method.to_string();
+    }
     let Some(params) = value.get("params").and_then(|v| v.as_object()) else {
         return method.to_string();
     };

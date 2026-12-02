@@ -8,7 +8,6 @@
 
 import { Tokens } from "theme.slint";
 import { Gap, NavItem } from "widgets/base.slint";
-import { StdButton } from "widgets/buttons.slint";
 import { GameItem, GameDetail, SaveItem, ConfigInfo, DebugPanelItem, EnvCheckRow, PathPick, ProcessPickRow, WineInfo } from "types.slint";
 import { AppNav } from "app-nav.slint";
 import { GamesPage } from "pages/games.slint";
@@ -18,6 +17,8 @@ import { SyncPage } from "pages/sync.slint";
 import { SettingsPage } from "pages/settings.slint";
 import { GamescopePathState } from "pages/gamescope-path.slint";
 export { GamescopePathState }
+import { GraphicsBoard } from "state/graphics-board.slint";
+export { GraphicsBoard }
 import { SettingsLogsPage } from "pages/settings-logs.slint";
 import { LogBoard } from "pages/log-viewer.slint";
 import { ProcessPicker, ProcessPickerState } from "widgets/process-picker.slint";
@@ -64,9 +65,7 @@ export component AppWindow inherits Window {
     changed game-open => { if !root.game-open && LogBoard.mode == 1 { LogBoard.close(); } }
     in-out property <string> connection-label: "";
     in-out property <int> connection-state: 0;       // 0 检测中 / 1 已连接 / 2 未连接
-    in-out property <bool> can-reconnect: false;
     in-out property <string> error: "";
-    in-out property <bool> loading: false;
     private property <bool> background-notice-expired: false;
     background-notice-timer := Timer {
         interval: 3s;
@@ -94,7 +93,6 @@ export component AppWindow inherits Window {
     in-out property <PathPick> path-pick: { token: 0, target: -1, value: "" };
 
     callback tab-changed(int);
-    callback refresh();
     callback browse-new-game-dir();
     callback browse-new-exe();
     callback browse-game-dir();
@@ -262,9 +260,7 @@ export component AppWindow inherits Window {
                 tab: root.tab;
                 connection-state: root.connection-state;
                 connection-label: root.connection-label;
-                can-reconnect: root.can-reconnect;
                 tab-changed(index) => { root.tab = index; root.game-open = false; root.tab-changed(index); }
-                refresh => { root.refresh(); }
             }
 
             // ── 内容区 ──
@@ -291,11 +287,6 @@ export component AppWindow inherits Window {
                                 wrap: word-wrap;
                                 horizontal-stretch: 1;
                                 vertical-alignment: center;
-                            }
-                            StdButton {
-                                label: "重试";
-                                button-width: 76px;
-                                clicked => { root.refresh(); }
                             }
                         }
                     }
@@ -324,10 +315,8 @@ export component AppWindow inherits Window {
                             games: root.games;
                             subtitle: root.library-subtitle;
                             empty: root.library-empty;
-                            loading: root.loading;
                             search <=> root.search;
                             search-changed(text) => { root.search-changed(text); }
-                            refresh => { root.refresh(); }
                             open-game(id) => { root.open-game(id); }
                             toggle-run(id) => { root.toggle-run(id); }
                         }
@@ -441,6 +430,7 @@ export component AppWindow inherits Window {
                         if root.tab == 4 : SettingsPage {
                             width: 100%; height: 100%;
                             visible: LogBoard.mode != 2;
+                            graphics-active: LogBoard.mode != 2;
                             service-status: root.service-status;
                             service-state: root.service-state;
                             service-running: root.service-running;

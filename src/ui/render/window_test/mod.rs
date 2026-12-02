@@ -17,6 +17,7 @@ use crate::ui::test_support::{sync_payload, sync_status_fixture, ui_game};
 mod add;
 mod banner;
 mod cloud;
+mod graphics;
 mod save_layout;
 mod settings;
 mod versions;

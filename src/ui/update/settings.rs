@@ -42,7 +42,6 @@ pub(super) fn is_settings_message(message: &Message) -> bool {
             | Message::SavePathExcludeChanged(..)
             | Message::AddSavePath
             | Message::RemoveSavePath(..)
-            | Message::Tick
             | Message::StatusLoaded(..)
             | Message::ConfigSourcePicked(..)
             | Message::ConfigSourceSwitched(..)
@@ -53,21 +52,31 @@ pub(super) fn is_settings_message(message: &Message) -> bool {
 
 impl App {
     pub(in crate::ui) fn load_tab_data(&mut self) -> Task<Message> {
-        if self.daemon_startup != daemon_startup::StartupState::Ready {
+        if self.daemon_paused || self.daemon_startup != daemon_startup::StartupState::Ready {
             return Task::none();
         }
         match self.tab {
             Tab::Cloud => self.cloud_entered(),
-            Tab::Settings | Tab::Sync => {
-                let wine =
-                    self.activity("探测 wine", load_wine_status(), Message::WineStatusLoaded);
-                if self.tab == Tab::Settings {
-                    Task::batch([wine, self.load_gamescope_path(), self.reload_environment()])
+            Tab::Games => self.read_library(false),
+            Tab::Sync => self.reload_sync(),
+            Tab::Settings => {
+                let wine = if self.wine_status.is_none() {
+                    self.activity("探测 wine", load_wine_status(), Message::WineStatusLoaded)
                 } else {
-                    Task::batch([wine, self.reload_sync()])
-                }
+                    Task::none()
+                };
+                let environment = if self.environment.is_none() {
+                    self.reload_environment()
+                } else {
+                    Task::none()
+                };
+                Task::batch([
+                    wine,
+                    environment,
+                    self.update_graphics(Message::GraphicsReload),
+                ])
             }
-            _ => Task::none(),
+            Tab::Add => Task::none(),
         }
     }
 
@@ -82,29 +91,13 @@ impl App {
         )
     }
 
-    /// 会话轮询的那一拍:问一次状态,并挂上下一拍。
-    ///
-    /// 单独成函数是有理由的:`Tick` 是"只能由自身续期"的链,后台任务 panic 时那一拍会
-    /// 被整条丢掉 —— [`Message::EffectPanicked`] 负责把同一拍重新接上(见 `driver::spawn`)。
-    pub(super) fn poll_status(&mut self) -> Task<Message> {
+    /// 一次只读的 `daemon.status`；无论结果如何都不续期。
+    pub(in crate::ui) fn read_status(&self) -> Task<Message> {
         let socket = self.daemon_socket.clone();
-        let poll = Task::perform(
+        Task::perform(
             async move { load_status(&socket).await },
             Message::StatusLoaded,
-        );
-        let next = Task::perform(async { tokio::time::sleep(STATUS_POLL).await }, |_| {
-            Message::Tick
-        });
-        let poll = match self.daemon_startup {
-            daemon_startup::StartupState::Pending | daemon_startup::StartupState::Deferred
-                if !self.daemon_paused =>
-            {
-                self.begin_daemon_startup()
-            }
-            daemon_startup::StartupState::Checking if !self.daemon_paused => Task::none(),
-            _ => poll,
-        };
-        Task::batch([poll, next])
+        )
     }
 
     /// update_settings 负责的那一批消息。
@@ -119,13 +112,15 @@ impl App {
                     return Task::none();
                 }
                 self.background_start_sent = false;
+                self.retry_attempts = 0;
                 self.set_daemon_paused(false);
                 self.service_busy = true;
                 self.service_msg = None;
                 self.begin_daemon_startup()
             }
             Message::ServiceStop => {
-                // 先立旗再发请求:回包还没回来时那次会话轮询就可能已经在路上了。
+                self.graphics.clear();
+                // 先立旗再发请求，拦住在途的状态回包和启动重试。
                 self.set_daemon_paused(true);
                 self.service_busy = true;
                 self.service_msg = None;
@@ -371,7 +366,6 @@ impl App {
                 }
                 Task::none()
             }
-            Message::Tick => self.poll_status(),
             Message::StatusLoaded(Ok(status)) => {
                 if self.daemon_paused
                     && (self.service_busy
@@ -389,7 +383,7 @@ impl App {
                     self.background_start_sent = false;
                 }
                 self.running = status.sessions;
-                let background_finished = self.observe_background_status(
+                self.observe_background_status(
                     status.requested_at,
                     status.background_auto_sync,
                     status.background_sync,
@@ -416,38 +410,40 @@ impl App {
                     self.gamescope.input = path.unwrap_or_default();
                 }
                 self.daemon_connected = Some(true);
-                // 会话轮询有回应就说明它活着 —— 哪怕是别处重新起的。这时"已停止"
+                // 状态查询有回应就说明它活着 —— 哪怕是别处重新起的。这时"已停止"
                 // 那块牌子必须摘掉,不然侧栏说"已连接"、设置页说过"已停止"。
                 //
                 // ⚠ 但有一次启停请求在途时**不能**摘:那段窗口里的状态回包是"停止请求
                 // 发出之前"就发出去的,拿它撤销用户刚点的「停止服务」,界面会从"已停止"
-                // 跳回"未运行",用户再点一次刷新就把守护进程又拉回来了(BUG-18)。
+                // 跳回"未运行"(BUG-18)。
                 if !self.service_busy {
                     let was_paused = self.daemon_paused;
                     self.set_daemon_paused(false);
-                    if was_paused {
+                    if was_paused
+                        || matches!(
+                            self.daemon_startup,
+                            daemon_startup::StartupState::Pending
+                                | daemon_startup::StartupState::Deferred
+                        )
+                    {
                         return self.begin_daemon_startup();
                     }
                 }
                 if self.daemon_startup != daemon_startup::StartupState::Ready {
                     return Task::none();
                 }
-                let start = self.start_background_sync_once();
-                Task::batch([
-                    start,
-                    self.refresh_from_status(status.ui_revisions, background_finished),
-                ])
+                self.start_background_sync_once()
             }
             Message::StatusLoaded(Err(e)) => {
-                // Do not fight the reconnect loop for the error banner; just
-                // mark the daemon as gone and let the user see it.
+                // 记录断线；下次切页或手动启动时再握手。
                 self.daemon_connected = Some(false);
                 if self.daemon_startup == daemon_startup::StartupState::Ready && !self.daemon_paused
                 {
+                    self.graphics.clear();
                     self.daemon_startup = daemon_startup::StartupState::Pending;
                     self.background_start_sent = false;
                 }
-                tracing::debug!("status poll failed: {e}");
+                tracing::debug!("状态查询失败：{e}");
                 Task::none()
             }
 
@@ -471,11 +467,7 @@ impl App {
                     Ok(message) => {
                         self.config_msg = Some((message, true));
                         // 位置变了 ⇒ 重读一次状态,把新路径与按钮的可用性推回去。
-                        let socket = self.daemon_socket.clone();
-                        return Task::perform(
-                            async move { load_status(&socket).await },
-                            Message::StatusLoaded,
-                        );
+                        return self.read_status();
                     }
                     Err(e) => self.config_msg = Some((format!("切换失败: {e}"), false)),
                 }

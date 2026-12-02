@@ -110,11 +110,10 @@ pub struct App {
     pub(super) wine_status: Option<WineStatus>,
     pub(super) wine_msg: Option<String>,
     pub(super) gamescope: GamescopePathForm,
+    pub(super) graphics: GraphicsSettings,
     /// 设置页:后台服务(守护进程)的手动启动 / 停止。
     ///
-    /// `daemon_paused` 是用户**亲手**停掉服务之后立的旗:自动重连(每 3 秒的轮询、
-    /// 刷新、失败退避重试)这时都不许把守护进程悄悄拉回来 —— 否则"停止"按下去三秒
-    /// 就自己复活了。它只在连上守护进程(用户点了启动、或从别处起了一个)时清掉。
+    /// 用户亲手停掉服务后，切页和延迟重试都不能再次启动它。
     pub(super) service_busy: bool,
     /// 服务那一行小字，**带语义**（B13）—— 好坏由写入点说了算，见 [`FormMsg`]。
     pub(super) service_msg: Option<FormMsg>,
@@ -152,7 +151,7 @@ pub struct App {
     pub(super) config_msg: Option<(String, bool)>,
     /// Automatic reconnect bookkeeping.
     pub(super) retry_attempts: u32,
-    /// Live sessions by game id (refreshed periodically).
+    /// 最近一次按需查询返回的会话，按游戏 ID 索引。
     pub(super) running: std::collections::BTreeMap<String, SessionInfo>,
     /// Settings tab: cloud sync.
     pub(super) sync_status: Option<SyncStatus>,
@@ -241,6 +240,7 @@ impl App {
                 wine_status: None,
                 wine_msg: None,
                 gamescope: GamescopePathForm::default(),
+                graphics: GraphicsSettings::default(),
                 service_busy: false,
                 service_msg: None,
                 daemon_paused: false,
@@ -277,16 +277,12 @@ impl App {
                 debug_panel: None,
             },
             Task::batch([
-                Task::perform(async {}, |_| Message::Refresh),
+                Task::perform(async {}, |_| Message::DaemonStartupRequested),
                 // 「浏览…」能不能用,开机就问一次(没有对话框的桌面上按钮要灰着并说明)。
                 Task::perform(
                     async { crate::picker::probe().await },
                     Message::PickerProbed,
                 ),
-                // Start the periodic session poll.
-                Task::perform(async { tokio::time::sleep(STATUS_POLL).await }, |_| {
-                    Message::Tick
-                }),
             ]),
         )
     }

@@ -207,6 +207,7 @@ pub(super) fn settings_page(mut ui: Ui) {
     crate::ui::driver::install_state(ui);
     let window = handle.upgrade().expect("窗口还在");
     crate::ui::wire::install_callbacks(&window);
+    super::graphics::settings_panel(&window);
 
     let assert_app = |check: &dyn Fn(&App)| with_ui(|ui| check(&ui.app));
     let draft = || with_ui(|ui| ui.app.draft.clone().expect("单游戏设置页要有草稿"));

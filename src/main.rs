@@ -11,6 +11,7 @@ mod daemon;
 mod desktop;
 mod display;
 mod game;
+mod graphics;
 mod logs;
 mod mount;
 mod picker;

@@ -204,6 +204,7 @@ impl Daemon {
             launch_log: None,
             #[cfg(unix)]
             gamescope_path: None,
+            environment: None,
             game_id: &game.id,
             // 观测会话里 `exe` 不是要启动的东西,而是**身份**(见 `LaunchSpec::watch_only`)。
             exe: &exe,
